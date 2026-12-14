@@ -34,8 +34,7 @@ st.set_page_config(
 st.markdown("""
 <style>
 [data-testid="stDataFrame"] { color: #202124 !important; }
-[data-testid="stDataFrame"] div[role="gridcell"],
-[data-testid="stDataFrame"] div[role="columnheader"] {
+[data-testid="stDataFrame"] div[role="gridcell"] {
     color: #202124 !important;
 }
 [data-testid="stDataFrame"] a { color: #075985 !important; }
