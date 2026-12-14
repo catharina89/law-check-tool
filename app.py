@@ -12,6 +12,7 @@
 import io
 import os
 import re
+import difflib
 import time
 import urllib.parse
 import urllib.request
@@ -28,6 +29,18 @@ st.set_page_config(
     page_icon="📋",
     layout="wide",
 )
+
+# 결과표의 글자색·배경색을 명시해 라이트/다크 테마 모두에서 가독성을 확보합니다.
+st.markdown("""
+<style>
+[data-testid="stDataFrame"] { color: #202124 !important; }
+[data-testid="stDataFrame"] div[role="gridcell"],
+[data-testid="stDataFrame"] div[role="columnheader"] {
+    color: #202124 !important;
+}
+[data-testid="stDataFrame"] a { color: #075985 !important; }
+</style>
+""", unsafe_allow_html=True)
 
 SEARCH_URL = "https://www.law.go.kr/DRF/lawSearch.do"
 
@@ -154,6 +167,11 @@ def looks_like_law(name):
         return False
     if not name.endswith(LAW_SUFFIXES):
         return False
+    # 일반 문장의 끝에 붙은 "방법"을 법령명으로 오인하는 사례 방지
+    if re.search(r"(평가|추진|수행|운영|관리|적용|산정|선정)?\s*기준?\s*및\s*방법$|방법$", name):
+        return False
+    if any(word in name for word in ("평가 기준", "작성 방법", "추진 방법", "수행 방법")):
+        return False
     for pat in NOISE_PATTERNS:
         if pat.search(name):
             return False
@@ -185,6 +203,27 @@ def extract_law_names(text):
                 results.append(c)
 
     return results
+
+
+def extract_article_refs(text):
+    """본문에서 조문 인용 표현을 추출합니다(조문 내용의 법적 유효성 검증과는 별개)."""
+    pattern = r"제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?"
+    found = re.findall(pattern, text or "")
+    return list(dict.fromkeys(re.sub(r"\s+", "", item) for item in found))
+
+
+def excel_bytes(dataframe):
+    """검토 결과를 엑셀 파일로 변환합니다."""
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        dataframe.to_excel(writer, index=False, sheet_name="법령검토결과")
+        ws = writer.sheets["법령검토결과"]
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+        for column_cells in ws.columns:
+            max_length = max(len(str(cell.value or "")) for cell in column_cells)
+            ws.column_dimensions[column_cells[0].column_letter].width = min(max(max_length + 2, 12), 55)
+    return output.getvalue()
 
 
 def read_document_text(uploaded_file):
@@ -281,6 +320,12 @@ def check_one(oc, gubun, query_name):
 
     primary_result["matched_target"] = primary_target
     primary_result["exact_match"] = False
+    candidates = primary_result.get("candidates", [])
+    if candidates:
+        names = [item.get("name", "") for item in candidates if item.get("name")]
+        primary_result["suggestions"] = difflib.get_close_matches(query_name, names, n=5, cutoff=0.25)
+    else:
+        primary_result["suggestions"] = []
     return primary_result
 
 
@@ -372,6 +417,14 @@ with tab0:
             )
         else:
             st.success(f"문서에서 법령·지침 {len(found_laws)}건을 찾았습니다.")
+            article_refs = extract_article_refs(doc_text)
+            if article_refs:
+                st.info(
+                    f"조문 인용 {len(article_refs)}건도 발견했습니다: "
+                    + ", ".join(article_refs[:20])
+                    + (" 등" if len(article_refs) > 20 else "")
+                    + " · 조문 번호 추출 기능이며 조문 내용의 개정·적용 여부는 별도 확인이 필요합니다."
+                )
 
             # 사용자가 추출 결과를 확인/수정할 수 있게 표시
             edited = st.data_editor(
@@ -396,21 +449,26 @@ with tab0:
                     official_name = r.get("name") or ""
                     is_match = official_name and normalize_name(official_name) == normalize_name(name)
                     if r.get("error"):
-                        status = "⚠️ 확인필요"
-                        note = "검색 결과를 확인하지 못했습니다. 입력 명칭·구분·API 응답을 확인하고 공식 사이트에서 다시 검색하세요. 검색 실패만으로 폐지 여부를 판단할 수 없습니다."
+                        if r.get("error") == "검색결과 없음":
+                            status = "⚠️ 검색결과 없음"
+                            note = "현재 검색 결과가 없습니다. 폐지로 단정하지 말고 명칭·구분·연혁을 공식 사이트에서 확인하세요."
+                        else:
+                            status = "⚠️ 확인필요"
+                            note = "API 또는 응답 처리 오류입니다. 검색 실패만으로 폐지 여부를 판단할 수 없습니다."
                     elif is_match and r.get("auto_corrected_from"):
-                        status = "✅ 현행"
-                        note = f"{r.get('auto_corrected_to')}(으)로 확인됨"
+                        status = "🔵 명칭 일치(구분 보정)"
+                        note = f"{r.get('auto_corrected_to')}(으)로 분류되어 확인됨"
                     elif is_match:
-                        status = "✅ 현행"
-                        note = ""
+                        status = "✅ 명칭 일치"
+                        note = "검색된 정식 명칭과 일치합니다. 시행일·연혁은 원문에서 최종 확인하세요."
                     else:
-                        status = "❗ 미현행 의심"
-                        note = f"문서의 명칭과 다릅니다. 현재 정식명칭: {official_name}"
+                        status = "❗ 명칭 불일치"
+                        note = "개정·명칭 변경·입력 오류 가능성이 있습니다. 불일치만으로 폐지로 판단하지 마세요."
                     results.append({
                         "문서에 적힌 명칭": name,
-                        "상태": status,
-                        "현행 정식명칭": official_name,
+                        "검사 결과": status,
+                        "검색된 정식명칭": official_name,
+                        "유사 검색 후보": " / ".join(r.get("suggestions", [])),
                         "최신 시행일자": format_date(r.get("enforce_date")),
                         "소관부처": r.get("dept") or "",
                         "공식 원문": r.get("url") or "",
@@ -422,36 +480,40 @@ with tab0:
                 result_df = pd.DataFrame(results)
 
                 # 요약
-                n_ok = sum(1 for r in results if r["상태"] == "✅ 현행")
-                n_warn = sum(1 for r in results if r["상태"] == "❗ 미현행 의심")
-                n_check = sum(1 for r in results if r["상태"] == "⚠️ 확인필요")
+                n_ok = sum(1 for r in results if r["검사 결과"].startswith("✅"))
+                n_warn = sum(1 for r in results if r["검사 결과"].startswith("❗"))
+                n_check = len(results) - n_ok - n_warn
 
                 c1, c2, c3 = st.columns(3)
-                c1.metric("✅ 현행", f"{n_ok}건")
-                c2.metric("❗ 미현행 의심", f"{n_warn}건")
-                c3.metric("⚠️ 확인필요", f"{n_check}건")
+                c1.metric("✅ 명칭 일치", f"{n_ok}건")
+                c2.metric("❗ 명칭 불일치", f"{n_warn}건")
+                c3.metric("⚠️ 추가 확인", f"{n_check}건")
 
-                if n_warn or n_check:
-                    st.warning(
-                        f"수정이 필요할 수 있는 항목이 {n_warn + n_check}건 있습니다. "
-                        "아래 표의 '조치 안내'를 확인하세요."
-                    )
-                else:
-                    st.success("모든 법령·지침이 현행 명칭과 일치합니다.")
-
-                def highlight_status(row):
-                    if row["상태"] == "✅ 현행":
-                        return ["background-color: #C6EFCE"] * len(row)
-                    elif row["상태"] == "❗ 미현행 의심":
-                        return ["background-color: #FFC7CE"] * len(row)
-                    else:
-                        return ["background-color: #FFEB9C"] * len(row)
-
-                st.dataframe(
-                    result_df.style.apply(highlight_status, axis=1),
-                    use_container_width=True,
+                st.warning(
+                    "이 검사는 검색된 정식 명칭과의 일치 여부를 확인합니다. "
+                    "검색 실패나 명칭 불일치만으로 법령의 폐지 여부를 단정하지 않습니다. "
+                    "시행일·개정 연혁·조문 적용 여부는 공식 원문에서 최종 확인하세요."
                 )
 
+                def highlight_status(row):
+                    if row["검사 결과"].startswith("✅"):
+                        return ["background-color: #D1FAE5; color: #14532D"] * len(row)
+                    elif row["검사 결과"].startswith("❗"):
+                        return ["background-color: #FEE2E2; color: #7F1D1D"] * len(row)
+                    elif row["검사 결과"].startswith("🔵"):
+                        return ["background-color: #DBEAFE; color: #1E3A8A"] * len(row)
+                    else:
+                        return ["background-color: #FEF3C7; color: #78350F"] * len(row)
+
+                styled_results = result_df.style.apply(highlight_status, axis=1)
+                st.dataframe(styled_results, use_container_width=True)
+
+                st.download_button(
+                    "📥 검사 결과 엑셀 다운로드",
+                    data=excel_bytes(result_df),
+                    file_name=f"제안요청서_법령검사결과_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
                 st.download_button(
                     "📥 검사 결과 CSV 다운로드",
                     data=result_df.to_csv(index=False).encode("utf-8-sig"),
@@ -589,8 +651,15 @@ with tab2:
                         else:
                             return ["background-color: #FFEB9C"] * len(row)
 
-                    st.dataframe(result_df.style.apply(highlight, axis=1), use_container_width=True)
-
+                    st.dataframe(
+                        result_df.style.apply(highlight, axis=1).set_properties(**{"color": "#202124"}),
+                        use_container_width=True,
+                    )
+                    st.download_button(
+                        "📥 결과 엑셀 다운로드", data=excel_bytes(result_df),
+                        file_name=f"법령체크결과_{datetime.now().strftime('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    )
                     csv_data = result_df.to_csv(index=False).encode("utf-8-sig")
                     st.download_button(
                         "📥 결과 CSV 다운로드", data=csv_data,
