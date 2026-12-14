@@ -96,6 +96,8 @@ def parse_search_result(xml_bytes):
         if name:
             items.append({
                 "name": name,
+                "law_id": find_first_text(item, ["법령ID", "법령id"]),
+                "mst": find_first_text(item, ["법령일련번호", "법령키"]),
                 "proclaim_date": find_first_text(item, ["공포일자"]),
                 "enforce_date": find_first_text(item, ["시행일자"]),
                 "dept": find_first_text(item, ["소관부처명", "소관부처"]),
@@ -328,6 +330,76 @@ def check_one(oc, gubun, query_name):
     return primary_result
 
 
+def article_to_jo_code(article_text):
+    """제2조, 10조의2 등의 조문 표기를 API용 6자리 JO 코드로 변환합니다."""
+    match = re.fullmatch(r"\s*제?\s*(\d+)\s*조(?:\s*의\s*(\d+))?\s*", str(article_text))
+    if not match:
+        raise ValueError("조문은 '제2조' 또는 '제10조의2' 형식으로 입력해 주세요.")
+    main_no = int(match.group(1))
+    sub_no = int(match.group(2) or 0)
+    if main_no > 9999 or sub_no > 99:
+        raise ValueError("조문 번호 범위를 확인해 주세요.")
+    return f"{main_no:04d}{sub_no:02d}"
+
+
+def get_law_article(oc, law_id, article_text):
+    """법제처 lawjosub API에서 현행 조문과 조문별 시행일·변경 표시를 조회합니다."""
+    jo_code = article_to_jo_code(article_text)
+    params = {"OC": oc, "target": "lawjosub", "type": "XML", "ID": str(law_id), "JO": jo_code}
+    raw = http_get("https://www.law.go.kr/DRF/lawService.do", params)
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        return {"error": f"조문 응답 XML을 해석하지 못했습니다: {e}"}
+
+    def local_values(tag_names):
+        wanted = {name.lower() for name in tag_names}
+        values = []
+        for node in root.iter():
+            if node.tag.split("}")[-1].lower() in wanted and node.text and node.text.strip():
+                values.append(node.text.strip())
+        return values
+
+    article_numbers = local_values(["조문번호"])
+    titles = local_values(["조문제목"])
+    contents = local_values(["조문내용", "항내용", "호내용", "목내용"])
+    effective_dates = local_values(["조문시행일자"])
+    changed = local_values(["조문변경여부"])
+    law_names = local_values(["법령명_한글", "법령명한글"])
+    if not article_numbers and not titles and not contents:
+        return {"error": "해당 조문을 확인하지 못했습니다. 법령명과 조문 번호를 확인하고 공식 원문을 재확인해 주세요."}
+
+    return {
+        "law_name": law_names[0] if law_names else "",
+        "article_no": article_numbers[0] if article_numbers else article_text,
+        "title": titles[0] if titles else "",
+        "content": "\n".join(contents),
+        "effective_date": effective_dates[0] if effective_dates else "",
+        "changed": changed[0] if changed else "",
+        "jo_code": jo_code,
+        "url": "https://www.law.go.kr",
+    }
+
+
+def lookup_law_article(oc, law_name, article_text):
+    """법령명을 먼저 정식 검색한 뒤 법령 ID로 현행 조문을 조회합니다."""
+    found = check_one(oc, "법령", law_name)
+    official_name = found.get("name") or ""
+    law_id = found.get("law_id")
+    if found.get("error") or not law_id:
+        return {"error": "법령 ID를 확인하지 못했습니다. 법령명을 정확히 입력하거나 공식 사이트에서 확인해 주세요."}
+    if normalize_name(official_name) != normalize_name(law_name):
+        return {
+            "error": f"입력한 법령명과 검색된 정식 명칭이 다릅니다: {official_name}",
+            "suggestions": found.get("suggestions", []),
+            "official_name": official_name,
+        }
+    result = get_law_article(oc, law_id, article_text)
+    result["official_name"] = official_name
+    result["law_url"] = found.get("url") or ""
+    return result
+
+
 # ------------------------------------------------------------------
 # 화면 구성
 # ------------------------------------------------------------------
@@ -365,10 +437,11 @@ with st.sidebar:
 if not oc:
     st.info("왼쪽 사이드바에서 API 인증 설정 상태를 확인해 주세요. 인증값은 배포환경에서 자동으로 불러옵니다.")
 
-tab0, tab1, tab2 = st.tabs([
+tab0, tab1, tab2, tab3 = st.tabs([
     "📄 제안요청서 파일 검사 (권장)",
     "📝 법령명 직접 입력",
     "📊 엑셀로 여러 건 조회",
+    "⚖️ 조문 내용 검증",
 ])
 
 # ---- 탭 0: 제안요청서 파일 업로드 → 법령명 자동 추출 → 일괄 검사 ----
@@ -568,6 +641,59 @@ with tab1:
                 c4.metric("소관부처", result.get("dept") or "-")
                 if result.get("url"):
                     st.link_button("국가법령정보센터 원문 열기", result["url"])
+
+# ---- 탭 3: 법령명 + 조문 번호로 현행 조문 본문 조회 ----
+with tab3:
+    st.subheader("법령의 특정 조문이 실제로 존재하는지 확인합니다")
+    st.caption(
+        "법령명을 정식 검색한 다음 법제처 현행 조문 API에서 조문 본문과 조문별 시행일·변경 표시를 조회합니다. "
+        "과거 기준일의 조문이나 부칙 경과조치까지 판정하는 기능은 아닙니다."
+    )
+    article_col1, article_col2 = st.columns([3, 1])
+    with article_col1:
+        article_law_name = st.text_input(
+            "법령명", placeholder="예: 개인정보 보호법", key="article_law_name"
+        )
+    with article_col2:
+        article_number = st.text_input(
+            "조문 번호", placeholder="예: 제29조 또는 제10조의2", key="article_number"
+        )
+
+    if st.button("🔎 조문 검증 및 본문 조회", type="primary", disabled=not oc, key="article_lookup_btn"):
+        if not article_law_name.strip() or not article_number.strip():
+            st.warning("법령명과 조문 번호를 모두 입력해 주세요.")
+        else:
+            try:
+                with st.spinner("법령과 조문을 국가법령정보센터에서 조회하고 있습니다..."):
+                    article_result = lookup_law_article(oc, article_law_name.strip(), article_number.strip())
+                if article_result.get("error"):
+                    st.warning(article_result["error"])
+                    if article_result.get("suggestions"):
+                        st.caption("유사 법령 후보: " + " / ".join(article_result["suggestions"]))
+                    if article_result.get("law_url"):
+                        st.link_button("국가법령정보센터 법령 원문 열기", article_result["law_url"])
+                else:
+                    st.success("법령명과 조문을 조회했습니다. 아래는 현행 조문 API 응답입니다.")
+                    st.markdown(f"**법령:** {article_result.get('official_name') or article_result.get('law_name')}")
+                    st.markdown(f"**조문:** {article_result.get('article_no')} {article_result.get('title')}")
+                    d1, d2 = st.columns(2)
+                    d1.metric("조문 시행일자", format_date(article_result.get("effective_date")) or "정보 없음")
+                    d2.metric("조문 변경 표시", article_result.get("changed") or "정보 없음")
+                    st.text_area(
+                        "조회된 조문 내용",
+                        value=article_result.get("content") or "API 응답에 조문 본문이 없습니다. 공식 원문을 확인해 주세요.",
+                        height=260,
+                        disabled=True,
+                    )
+                    if article_result.get("law_url"):
+                        st.link_button("국가법령정보센터 법령 원문 열기", article_result["law_url"])
+                    st.caption(
+                        "주의: 이 기능은 현행 조문 조회입니다. 과거 특정 기준일의 적용 조문, "
+                        "개정 전후 비교, 부칙의 경과조치, 조문 해석을 자동 판정하지 않습니다."
+                    )
+            except Exception as e:
+                st.error(f"조문 조회 중 오류가 발생했습니다: {e}")
+
 
 # ---- 탭 2: 엑셀 업로드로 일괄 조회 ----
 with tab2:
