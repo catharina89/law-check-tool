@@ -578,7 +578,7 @@ with tab0:
                         return ["background-color: #FEF3C7; color: #78350F"] * len(row)
 
                 styled_results = result_df.style.apply(highlight_status, axis=1)
-                st.dataframe(styled_results, use_container_width=True)
+                st.table(styled_results)  # 행별 글자색이 유지되도록 정적 표로 표시
 
                 st.download_button(
                     "📥 검사 결과 엑셀 다운로드",
