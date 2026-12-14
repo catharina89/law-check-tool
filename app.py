@@ -309,12 +309,11 @@ with st.sidebar:
     st.markdown("---")
     with st.expander("OC 인증값 설정 방법"):
         st.markdown(
-            "1. Streamlit Community Cloud에서 이 앱의 Settings를 엽니다.\\n"
-            "2. Secrets 항목에 LAW_API_OC 값을 등록합니다.\\n"
-            "3. 앱을 재실행하면 인증값이 자동으로 적용됩니다.\\n\\n"
+            "1. Streamlit Community Cloud에서 이 앱의 Settings를 엽니다.\n"
+            "2. Secrets 항목에 LAW_API_OC 값을 등록합니다.\n"
+            "3. 앱을 재실행하면 인증값이 자동으로 적용됩니다.\\n\n"
             "인증값은 GitHub 소스코드에 직접 입력하지 마세요."
         )
-    st.markdown("---")
     st.markdown("---")
     st.caption("💡 이 도구는 참고용 자동 체크이며, "
                "최종 인용 정확성은 law.go.kr 원문으로 재확인하시기 바랍니다.")
