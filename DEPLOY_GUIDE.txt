@@ -4,7 +4,9 @@
 =================================================================
 
 [이 폴더 안 파일]
-- app.py                        : 웹앱 전체 코드
+- app.py                        : 웹앱 화면·API 호출 코드
+- law_utils.py                  : 법령명/조문 추출·약칭 사전·결과 분류·엑셀 생성 로직 (app.py와 같은 위치에 반드시 함께 올리기)
+- hwp_reader.py                 : HWP/HWPX 텍스트 추출
 - requirements.txt               : 필요한 파이썬 라이브러리 목록
 - .streamlit/secrets.toml.example : OC 값 설정 예시 (실제 값은 여기 쓰지 마세요)
 - .gitignore                     : secrets.toml이 실수로 GitHub에 올라가지 않게 막음

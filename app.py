@@ -9,6 +9,7 @@
 로컬 실행: streamlit run app.py
 배포: Streamlit Community Cloud에 이 저장소를 연결하면 자동 배포됩니다.
 """
+import hashlib
 import io
 import os
 import re
@@ -21,6 +22,14 @@ from datetime import datetime
 
 import pandas as pd
 import streamlit as st
+
+from law_utils import (
+    bucket_of, build_summary_df, classify, classify_article, csv_safe,
+    excel_bytes_multi, extract_article_refs, extract_law_article_pairs,
+    extract_law_names, format_date, mention_info, normalize_name,
+    pick_upcoming, resolve_alias_or_rename, row_style, today_kst,
+    LAW_ALIASES, KNOWN_RENAMES, STATUS_STYLE,
+)
 # ------------------------------------------------------------------
 # 기본 설정
 # ------------------------------------------------------------------
@@ -98,6 +107,8 @@ def parse_search_result(xml_bytes):
                 "name": name,
                 "law_id": find_first_text(item, ["법령ID", "법령id"]),
                 "mst": find_first_text(item, ["법령일련번호", "법령키"]),
+                "abbr": find_first_text(item, ["법령약칭명"]),
+                "change_type": find_first_text(item, ["제개정구분명"]),
                 "proclaim_date": find_first_text(item, ["공포일자"]),
                 "enforce_date": find_first_text(item, ["시행일자"]),
                 "dept": find_first_text(item, ["소관부처명", "소관부처"]),
@@ -108,123 +119,9 @@ def parse_search_result(xml_bytes):
     return {**items[0], "candidates": items, "error": None}
 
 
-def format_date(raw):
-    if not raw:
-        return ""
-    raw = raw.strip()
-    if re.fullmatch(r"\d{8}", raw):
-        return f"{raw[:4]}.{raw[4:6]}.{raw[6:]}"
-    return raw
-
-
-def normalize_name(s):
-    if not s:
-        return ""
-    return re.sub(r"\s+", "", s)
-
-
-# ------------------------------------------------------------------
-# 제안요청서 본문에서 법령명 자동 추출
-# ------------------------------------------------------------------
-LAW_SUFFIXES = (
-    "법", "법률", "시행령", "시행규칙", "기본법",
-    "지침", "고시", "예규", "훈령", "조례", "규칙", "요령", "기준",
-)
-
-NOISE_PATTERNS = [
-    re.compile(r'^제\s*\d+\s*장'),
-    re.compile(r'다음\s*각\s*호'),
-    re.compile(r'수행자'),
-    re.compile(r'^(관련|기타|해당|위|아래)\s'),
-    re.compile(r'(관련|각\s*호의)\s*법'),
-    re.compile(r'^(및|또|그|이하|령)'),
-    re.compile(r'하여야|해야|한다$|따른다$'),
-    re.compile(r'^\s*$'),
-]
-
-SHORT_LAW_WHITELIST = {
-    "민법", "상법", "헌법", "형법", "세법", "특허법", "저작권법",
-}
-
-
-def clean_law_name(name):
-    """추출된 문자열에서 조항·부가설명·번호·조사를 떼어내 법령명만 남긴다."""
-    if not name:
-        return ""
-    s = name.strip()
-    s = re.sub(r'^\s*\d+[.)]\s*', '', s)
-    s = re.sub(r'^[ㅇ□○·▪▫◦\-\s]+', '', s)
-    s = re.sub(r'\s*제\s*\d+\s*조.*$', '', s)
-    s = re.sub(r'\s*제\s*\d+\s*항.*$', '', s)
-    s = re.sub(r'\s*\([^)]*\)\s*$', '', s)
-    s = re.sub(r'(및|과|와|등|을|를|은|는|이|가)$', '', s).strip()
-    s = re.sub(r'\s+', ' ', s)
-    return s.strip()
-
-
-def looks_like_law(name):
-    """법령명처럼 보이는지 판정해 문장 조각 등 노이즈를 걸러낸다."""
-    if not name or len(name) < 2 or len(name) > 45:
-        return False
-    if not name.endswith(LAW_SUFFIXES):
-        return False
-    # 일반 문장의 끝에 붙은 "방법"을 법령명으로 오인하는 사례 방지
-    if re.search(r"(평가|추진|수행|운영|관리|적용|산정|선정)?\s*기준?\s*및\s*방법$|방법$", name):
-        return False
-    if any(word in name for word in ("평가 기준", "작성 방법", "추진 방법", "수행 방법")):
-        return False
-    for pat in NOISE_PATTERNS:
-        if pat.search(name):
-            return False
-    if name.endswith("법") and len(name) <= 3 and name not in SHORT_LAW_WHITELIST:
-        return False
-    return True
-
-
-def extract_law_names(text):
-    """
-    본문에서 법령명을 추출한다.
-    공문서는 법령명을 「 」 안에 넣는 관행이 있어 이를 1차 기준으로 삼고,
-    낫표가 거의 없는 문서는 줄 단위 목록 형태만 보조로 인정한다.
-    """
-    results = []
-    bracket_matches = re.findall(r'[「『]([^」』]{2,60})[」』]', text)
-    for m in bracket_matches:
-        c = clean_law_name(m)
-        if looks_like_law(c) and c not in results:
-            results.append(c)
-
-    if len(bracket_matches) < 2:
-        for line in text.split('\n'):
-            line = line.strip()
-            if not line or len(line) > 50:
-                continue
-            c = clean_law_name(line)
-            if looks_like_law(c) and c not in results:
-                results.append(c)
-
-    return results
-
-
-def extract_article_refs(text):
-    """본문에서 조문 인용 표현을 추출합니다(조문 내용의 법적 유효성 검증과는 별개)."""
-    pattern = r"제\s*\d+\s*조(?:의\s*\d+)?(?:\s*제\s*\d+\s*항)?"
-    found = re.findall(pattern, text or "")
-    return list(dict.fromkeys(re.sub(r"\s+", "", item) for item in found))
-
-
 def excel_bytes(dataframe):
     """검토 결과를 엑셀 파일로 변환합니다."""
-    output = io.BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        dataframe.to_excel(writer, index=False, sheet_name="법령검토결과")
-        ws = writer.sheets["법령검토결과"]
-        ws.freeze_panes = "A2"
-        ws.auto_filter.ref = ws.dimensions
-        for column_cells in ws.columns:
-            max_length = max(len(str(cell.value or "")) for cell in column_cells)
-            ws.column_dimensions[column_cells[0].column_letter].width = min(max(max_length + 2, 12), 55)
-    return output.getvalue()
+    return excel_bytes_multi({"법령검토결과": dataframe})
 
 
 def read_document_text(uploaded_file):
@@ -308,9 +205,11 @@ def check_one(oc, gubun, query_name):
     if exact:
         return {**primary_result, **exact, "matched_target": primary_target}
 
+    searched = [(primary_target, primary_result)]
     other_targets = [t for t in ("law", "admrul", "ordin") if t != primary_target]
     for alt_target in other_targets:
         alt_result = _search_one_target(oc, alt_target, query_name)
+        searched.append((alt_target, alt_result))
         exact = exact_candidate(alt_result)
         if exact:
             return {
@@ -318,6 +217,17 @@ def check_one(oc, gubun, query_name):
                 "auto_corrected_from": GUBUN_LABELS.get(primary_target, primary_target),
                 "auto_corrected_to": GUBUN_LABELS.get(alt_target, alt_target),
             }
+
+    # 정식명칭으로는 일치하지 않지만 법령 약칭(예: 국가계약법)과 일치하는 경우
+    for target, res in searched:
+        for candidate in res.get("candidates", []):
+            abbr = candidate.get("abbr")
+            if abbr and normalize_name(abbr) == normalize_name(query_name):
+                found = {**res, **candidate, "matched_target": target, "matched_by_abbr": True}
+                if target != primary_target:
+                    found["auto_corrected_from"] = GUBUN_LABELS.get(primary_target, primary_target)
+                    found["auto_corrected_to"] = GUBUN_LABELS.get(target, target)
+                return found
 
     primary_result["matched_target"] = primary_target
     primary_result["exact_match"] = False
@@ -328,6 +238,58 @@ def check_one(oc, gubun, query_name):
     else:
         primary_result["suggestions"] = []
     return primary_result
+
+
+# ------------------------------------------------------------------
+# 조회 결과 캐시 · 약칭/제명변경 해석 · 시행 예정 개정 확인
+# ------------------------------------------------------------------
+CACHE_TTL_SECONDS = 3600
+
+
+@st.cache_resource
+def _result_cache():
+    """같은 명칭을 반복 조회하지 않도록 프로세스 안에 결과를 잠시 보관합니다."""
+    return {}
+
+
+def cached_check_one(oc, gubun, query_name):
+    """check_one 결과를 1시간 보관합니다. 네트워크·파싱 오류는 보관하지 않습니다."""
+    store = _result_cache()
+    key = (gubun, normalize_name(query_name))
+    hit = store.get(key)
+    if hit and time.time() - hit[0] < CACHE_TTL_SECONDS:
+        return dict(hit[1])
+    result = check_one(oc, gubun, query_name)
+    if result.get("error") in (None, "검색결과 없음"):
+        store[key] = (time.time(), dict(result))
+    return result
+
+
+def find_upcoming_date(oc, official_name, target):
+    """시행 예정(미시행) 개정이 있으면 가장 이른 시행일(date)을 반환합니다. 없거나 실패하면 None."""
+    params = {"OC": oc, "target": target, "type": "XML", "query": official_name, "display": 10, "nw": 2}
+    try:
+        parsed = parse_search_result(http_get(SEARCH_URL, params))
+    except Exception:
+        return None
+    return pick_upcoming(parsed.get("candidates", []), official_name, today_kst())
+
+
+def check_with_hints(oc, gubun, name, check_upcoming=False):
+    """
+    약칭·제명 변경 사전을 먼저 적용해 정식명칭으로 조회하고,
+    필요하면 시행 예정 개정 여부까지 확인합니다.
+    """
+    hint = resolve_alias_or_rename(name)
+    query = hint["target"] if hint else name
+    result = dict(cached_check_one(oc, gubun, query))
+    if hint:
+        result["hint"] = hint
+    if check_upcoming and not result.get("error") and result.get("name"):
+        upcoming = find_upcoming_date(oc, result["name"], result.get("matched_target", "law"))
+        if upcoming:
+            result["upcoming_date"] = upcoming
+    return result
 
 
 def article_to_jo_code(article_text):
@@ -382,13 +344,21 @@ def get_law_article(oc, law_id, article_text):
 
 
 def lookup_law_article(oc, law_name, article_text):
-    """법령명을 먼저 정식 검색한 뒤 법령 ID로 현행 조문을 조회합니다."""
-    found = check_one(oc, "법령", law_name)
+    """법령명(약칭·구 명칭 포함)을 먼저 정식 검색한 뒤 법령 ID로 현행 조문을 조회합니다."""
+    hint = resolve_alias_or_rename(law_name)
+    expected_name = hint["target"] if hint else law_name
+    found = cached_check_one(oc, "법령", expected_name)
     official_name = found.get("name") or ""
     law_id = found.get("law_id")
     if found.get("error") or not law_id:
         return {"error": "법령 ID를 확인하지 못했습니다. 법령명을 정확히 입력하거나 공식 사이트에서 확인해 주세요."}
-    if normalize_name(official_name) != normalize_name(law_name):
+    if found.get("matched_target", "law") != "law":
+        return {
+            "error": "행정규칙·자치법규는 조문 조회를 지원하지 않습니다. 공식 사이트에서 직접 확인해 주세요.",
+            "official_name": official_name,
+            "law_url": found.get("url") or "",
+        }
+    if normalize_name(official_name) != normalize_name(expected_name) and not found.get("matched_by_abbr"):
         return {
             "error": f"입력한 법령명과 검색된 정식 명칭이 다릅니다: {official_name}",
             "suggestions": found.get("suggestions", []),
@@ -397,7 +367,132 @@ def lookup_law_article(oc, law_name, article_text):
     result = get_law_article(oc, law_id, article_text)
     result["official_name"] = official_name
     result["law_url"] = found.get("url") or ""
+    if hint:
+        result["hint"] = hint
     return result
+
+
+# ------------------------------------------------------------------
+# 결과표 생성 · 표시 공용 함수
+# ------------------------------------------------------------------
+def build_result_row(name, r, text=None, gubun_label=None, upcoming_checked=False):
+    label, _bucket, note = classify(name, r)
+    mentions, snippet = mention_info(text, name) if text else (0, "")
+    if r.get("upcoming_date"):
+        upcoming_cell = format_date(r["upcoming_date"].strftime("%Y%m%d"))
+    else:
+        upcoming_cell = "없음" if (upcoming_checked and not r.get("error")) else ("" if r.get("error") else "확인 안 함")
+    row = {"입력 명칭": name}
+    if gubun_label is not None:
+        row["입력구분"] = gubun_label
+    row.update({
+        "검사 결과": label,
+        "검색된 정식명칭": r.get("name") or "",
+        "최근 제개정": r.get("change_type") or "",
+        "공포일자": format_date(r.get("proclaim_date")),
+        "최신 시행일자": format_date(r.get("enforce_date")),
+        "시행 예정 개정": upcoming_cell,
+        "소관부처": r.get("dept") or "",
+        "유사 검색 후보": " / ".join(r.get("suggestions", [])),
+        "문서 내 언급": mentions or "",
+        "문맥 발췌": snippet,
+        "공식 원문": r.get("url") or "",
+        "조치 안내": note,
+    })
+    return row
+
+
+def run_batch_check(oc, items, text=None, check_upcoming=False):
+    """items: [(명칭, 구분)] 목록을 순서대로 조회해 결과 DataFrame을 만든다."""
+    rows = []
+    total = max(len(items), 1)
+    progress = st.progress(0, text="검사 준비 중...")
+    for i, (name, gubun_label) in enumerate(items):
+        progress.progress((i + 1) / total, text=f"검사 중 ({i + 1}/{len(items)}): {name}")
+        r = check_with_hints(oc, gubun_label or "법령", name, check_upcoming=check_upcoming)
+        rows.append(build_result_row(
+            name, r, text=text,
+            gubun_label=gubun_label if gubun_label is not None else None,
+            upcoming_checked=check_upcoming,
+        ))
+        time.sleep(0.3)
+    progress.empty()
+    df = pd.DataFrame(rows)
+    # 전부 비어 있는 선택 열(문맥 발췌 등)은 화면에서 숨깁니다.
+    keep = [c for c in df.columns if (df[c].astype(str) != "").any()]
+    return df[keep]
+
+
+def render_check_results(df):
+    buckets = df["검사 결과"].map(bucket_of)
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("✅ 명칭 일치", f"{int(buckets.isin(['ok', 'corrected']).sum())}건")
+    c2.metric("🟣🟠 약칭·제명변경", f"{int(buckets.isin(['alias', 'renamed']).sum())}건")
+    c3.metric("❗ 불일치·폐지표시", f"{int(buckets.isin(['mismatch', 'abolished']).sum())}건")
+    c4.metric("⚠️ 추가 확인", f"{int(buckets.isin(['notfound', 'error']).sum())}건")
+    st.warning(
+        "이 검사는 검색된 정식 명칭과의 일치 여부를 확인합니다. "
+        "검색 실패나 명칭 불일치만으로 법령의 폐지 여부를 단정하지 않습니다. "
+        "시행일·개정 연혁·조문 적용 여부는 공식 원문에서 최종 확인하세요."
+    )
+    styled = df.style.apply(lambda row: [row_style(row["검사 결과"])] * len(row), axis=1)
+    st.table(styled)  # 행별 글자색이 유지되도록 정적 표로 표시
+
+
+def render_downloads(df, file_stem, source_label, article_df=None, key_prefix="dl"):
+    now = datetime.now()
+    sheets = {"요약": build_summary_df(df, now, source_label, article_df), "법령검토결과": df}
+    if article_df is not None and len(article_df):
+        sheets["조문검증"] = article_df
+    stamp = now.strftime("%Y%m%d")
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        "📥 결과 엑셀 다운로드", data=excel_bytes_multi(sheets),
+        file_name=f"{file_stem}_{stamp}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"{key_prefix}_xlsx",
+    )
+    d2.download_button(
+        "📥 결과 CSV 다운로드", data=csv_safe(df).to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"{file_stem}_{stamp}.csv", mime="text/csv",
+        key=f"{key_prefix}_csv",
+    )
+
+
+def article_row_style(label):
+    bucket = {"✅": "ok", "🟠": "renamed", "⛔": "abolished"}.get(str(label)[:1], "notfound")
+    bg, fg = STATUS_STYLE[bucket]
+    return f"background-color: {bg}; color: {fg}"
+
+
+def run_article_batch(oc, pairs):
+    """[(법령명, 조문)] 목록의 현행 조문을 조회해 DataFrame으로 만든다."""
+    rows = []
+    total = max(len(pairs), 1)
+    progress = st.progress(0, text="조문 검증 준비 중...")
+    for i, (law, article, context) in enumerate(pairs):
+        progress.progress((i + 1) / total, text=f"조문 조회 중 ({i + 1}/{len(pairs)}): {law} {article}")
+        try:
+            res = lookup_law_article(oc, law, article)
+        except Exception as e:
+            res = {"error": f"조회 오류: {e}"}
+        label, note = classify_article(res)
+        content = (res.get("content") or "").replace("\n", " ")
+        rows.append({
+            "법령명(문서)": law,
+            "조문": article,
+            "조문 검증 결과": label,
+            "정식 법령명": res.get("official_name") or "",
+            "조문 제목": res.get("title") or "",
+            "조문 시행일자": format_date(res.get("effective_date")),
+            "조문 변경 표시": res.get("changed") or "",
+            "조문 내용(앞부분)": content[:140] + ("…" if len(content) > 140 else ""),
+            "안내": note,
+            "문서 속 문맥": context,
+        })
+        time.sleep(0.3)
+    progress.empty()
+    return pd.DataFrame(rows)
 
 
 # ------------------------------------------------------------------
@@ -427,8 +522,25 @@ with st.sidebar:
         st.markdown(
             "1. Streamlit Community Cloud에서 이 앱의 Settings를 엽니다.\n"
             "2. Secrets 항목에 LAW_API_OC 값을 등록합니다.\n"
-            "3. 앱을 재실행하면 인증값이 자동으로 적용됩니다.\\n\n"
+            "3. 앱을 재실행하면 인증값이 자동으로 적용됩니다.\n\n"
             "인증값은 GitHub 소스코드에 직접 입력하지 마세요."
+        )
+    st.markdown("---")
+    check_upcoming = st.checkbox(
+        "시행 예정(미시행) 개정도 확인",
+        value=False,
+        help="공포됐지만 아직 시행 전인 개정이 있는지 법령마다 1회 더 조회합니다. 검사 시간이 늘어납니다.",
+    )
+    with st.expander("ℹ️ 약칭·제명변경 내장 사전"):
+        st.caption("자주 쓰는 약칭과 제명이 바뀐 것으로 알려진 법령을 자동으로 정식명칭으로 바꿔 조회합니다. "
+                   "참고용이며 law_utils.py에서 항목을 추가할 수 있습니다.")
+        st.dataframe(
+            pd.DataFrame(
+                [("약칭", k, v) for k, v in LAW_ALIASES.items()]
+                + [("구 명칭", k, v[0]) for k, v in KNOWN_RENAMES.items()],
+                columns=["구분", "입력(공백 제외)", "조회 명칭"],
+            ),
+            hide_index=True, use_container_width=True,
         )
     st.markdown("---")
     st.caption("💡 이 도구는 참고용 자동 체크이며, "
@@ -463,7 +575,7 @@ with tab0:
         pasted_text = st.text_area(
             "제안요청서의 관련 법령 부분을 복사해서 붙여넣으세요",
             height=180,
-            placeholder="예:\n1. 「개인정보 보호법」\n2. 「전자정부법」 제45조\n3. 「국가정보화 기본법」",
+            placeholder="예:\n1. 「개인정보 보호법」\n2. 「전자정부법」 제45조\n3. 「지능정보화 기본법」",
             key="pasted_text",
         )
 
@@ -475,10 +587,15 @@ with tab0:
             doc_text, read_error = read_document_text(doc_file)
         if read_error:
             st.error(read_error)
+        source_label = doc_file.name
     elif pasted_text and pasted_text.strip():
         doc_text = pasted_text
+        source_label = "붙여넣은 본문"
+    else:
+        source_label = ""
 
     if doc_text:
+        doc_key = hashlib.md5(doc_text.encode("utf-8", "ignore")).hexdigest()
         found_laws = extract_law_names(doc_text)
 
         if not found_laws:
@@ -495,7 +612,7 @@ with tab0:
                     f"조문 인용 {len(article_refs)}건도 발견했습니다: "
                     + ", ".join(article_refs[:20])
                     + (" 등" if len(article_refs) > 20 else "")
-                    + " · 조문 번호 추출 기능이며 조문 내용의 개정·적용 여부는 별도 확인이 필요합니다."
+                    + " · 아래 '인용 조문 일괄 검증'에서 법령+조문 쌍을 실제 조문과 대조할 수 있습니다."
                 )
 
             # 사용자가 추출 결과를 확인/수정할 수 있게 표시
@@ -505,7 +622,6 @@ with tab0:
                 num_rows="dynamic",
                 key="extracted_editor",
             )
-
             st.caption("💡 잘못 추출된 항목은 위 표에서 직접 지우거나 고칠 수 있습니다.")
 
             if st.button("🔍 전체 검사 시작", type="primary", disabled=not oc, key="doc_check_btn"):
@@ -513,92 +629,72 @@ with tab0:
                     str(v).strip() for v in edited["검사대상 법령·지침명"].tolist()
                     if str(v).strip() and str(v).strip().lower() != "nan"
                 ]
-                results = []
-                progress = st.progress(0, text="검사 준비 중...")
-                for i, name in enumerate(targets):
-                    progress.progress((i + 1) / len(targets), text=f"검사 중: {name}")
-                    r = check_one(oc, "법령", name)
-                    official_name = r.get("name") or ""
-                    is_match = official_name and normalize_name(official_name) == normalize_name(name)
-                    if r.get("error"):
-                        if r.get("error") == "검색결과 없음":
-                            status = "⚠️ 검색결과 없음"
-                            note = "현재 검색 결과가 없습니다. 폐지로 단정하지 말고 명칭·구분·연혁을 공식 사이트에서 확인하세요."
-                        else:
-                            status = "⚠️ 확인필요"
-                            note = "API 또는 응답 처리 오류입니다. 검색 실패만으로 폐지 여부를 판단할 수 없습니다."
-                    elif is_match and r.get("auto_corrected_from"):
-                        status = "🔵 명칭 일치(구분 보정)"
-                        note = f"{r.get('auto_corrected_to')}(으)로 분류되어 확인됨"
-                    elif is_match:
-                        status = "✅ 명칭 일치"
-                        note = "검색된 정식 명칭과 일치합니다. 시행일·연혁은 원문에서 최종 확인하세요."
-                    else:
-                        status = "❗ 명칭 불일치"
-                        note = "개정·명칭 변경·입력 오류 가능성이 있습니다. 불일치만으로 폐지로 판단하지 마세요."
-                    results.append({
-                        "문서에 적힌 명칭": name,
-                        "검사 결과": status,
-                        "검색된 정식명칭": official_name,
-                        "유사 검색 후보": " / ".join(r.get("suggestions", [])),
-                        "최신 시행일자": format_date(r.get("enforce_date")),
-                        "소관부처": r.get("dept") or "",
-                        "공식 원문": r.get("url") or "",
-                        "조치 안내": note,
-                    })
-                    time.sleep(0.3)
-                progress.empty()
+                if not targets:
+                    st.warning("검사할 법령·지침명이 없습니다. 표에 항목을 추가해 주세요.")
+                else:
+                    df = run_batch_check(
+                        oc, [(t, None) for t in targets], text=doc_text, check_upcoming=check_upcoming
+                    )
+                    st.session_state["doc_results"] = {"key": doc_key, "df": df}
+                    st.session_state.pop("article_results", None)
 
-                result_df = pd.DataFrame(results)
+        # --- 저장된 검사 결과 표시 (다운로드 버튼을 눌러도 화면이 유지됩니다) ---
+        saved = st.session_state.get("doc_results")
+        if saved and saved["key"] == doc_key:
+            render_check_results(saved["df"])
 
-                # 요약
-                n_ok = sum(1 for r in results if r["검사 결과"].startswith("✅"))
-                n_warn = sum(1 for r in results if r["검사 결과"].startswith("❗"))
-                n_check = len(results) - n_ok - n_warn
+        # --- 법령 + 조문 쌍 일괄 검증 ---
+        pairs = extract_law_article_pairs(doc_text)
+        st.markdown("#### 🔗 인용 조문 일괄 검증")
+        if not pairs:
+            st.caption("「법령명」 제N조 형태로 인용된 조문을 찾지 못했습니다.")
+        else:
+            st.caption(
+                f"「법령명」 제N조 형태의 인용 {len(pairs)}건을 찾았습니다. "
+                "현행 조문이 존재하는지, 삭제된 조문은 아닌지 확인합니다. "
+                "(행정규칙·자치법규 조문은 지원하지 않으며, '같은 법'은 바로 앞 법령으로 연결합니다.)"
+            )
+            pair_edit = st.data_editor(
+                pd.DataFrame(pairs).rename(columns={"law": "법령명", "article": "조문", "context": "문서 속 문맥"}),
+                use_container_width=True, num_rows="dynamic", key="pair_editor",
+            )
+            max_pairs = st.slider("최대 검증 건수", 1, 60, min(max(len(pairs), 1), 30), key="pair_max",
+                                  help="조문 1건당 API를 여러 번 호출하므로 건수가 많으면 오래 걸립니다.")
+            if st.button("🔎 인용 조문 일괄 검증", disabled=not oc, key="pair_check_btn"):
+                targets = [
+                    (str(r["법령명"]).strip(), str(r["조문"]).strip(), str(r.get("문서 속 문맥") or ""))
+                    for r in pair_edit.to_dict("records")
+                    if str(r.get("법령명") or "").strip() not in ("", "nan")
+                    and str(r.get("조문") or "").strip() not in ("", "nan")
+                ][:max_pairs]
+                if not targets:
+                    st.warning("검증할 법령·조문이 없습니다.")
+                else:
+                    st.session_state["article_results"] = {"key": doc_key, "df": run_article_batch(oc, targets)}
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("✅ 명칭 일치", f"{n_ok}건")
-                c2.metric("❗ 명칭 불일치", f"{n_warn}건")
-                c3.metric("⚠️ 추가 확인", f"{n_check}건")
+            saved_art = st.session_state.get("article_results")
+            if saved_art and saved_art["key"] == doc_key:
+                adf = saved_art["df"]
+                a_labels = adf["조문 검증 결과"].astype(str)
+                a1, a2, a3 = st.columns(3)
+                a1.metric("✅ 조문 확인", f"{int(a_labels.str.startswith('✅').sum())}건")
+                a2.metric("⛔🟠 삭제·변경 표시", f"{int(a_labels.str.startswith(('⛔', '🟠')).sum())}건")
+                a3.metric("⚠️ 추가 확인", f"{int((~a_labels.str.startswith(('✅', '⛔', '🟠'))).sum())}건")
+                st.table(adf.style.apply(lambda row: [article_row_style(row["조문 검증 결과"])] * len(row), axis=1))
 
-                st.warning(
-                    "이 검사는 검색된 정식 명칭과의 일치 여부를 확인합니다. "
-                    "검색 실패나 명칭 불일치만으로 법령의 폐지 여부를 단정하지 않습니다. "
-                    "시행일·개정 연혁·조문 적용 여부는 공식 원문에서 최종 확인하세요."
-                )
-
-                def highlight_status(row):
-                    if row["검사 결과"].startswith("✅"):
-                        return ["background-color: #D1FAE5; color: #14532D"] * len(row)
-                    elif row["검사 결과"].startswith("❗"):
-                        return ["background-color: #FEE2E2; color: #7F1D1D"] * len(row)
-                    elif row["검사 결과"].startswith("🔵"):
-                        return ["background-color: #DBEAFE; color: #1E3A8A"] * len(row)
-                    else:
-                        return ["background-color: #FEF3C7; color: #78350F"] * len(row)
-
-                styled_results = result_df.style.apply(highlight_status, axis=1)
-                st.table(styled_results)  # 행별 글자색이 유지되도록 정적 표로 표시
-
-                st.download_button(
-                    "📥 검사 결과 엑셀 다운로드",
-                    data=excel_bytes(result_df),
-                    file_name=f"제안요청서_법령검사결과_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                )
-                st.download_button(
-                    "📥 검사 결과 CSV 다운로드",
-                    data=result_df.to_csv(index=False).encode("utf-8-sig"),
-                    file_name=f"제안요청서_법령검사결과_{datetime.now().strftime('%Y%m%d')}.csv",
-                    mime="text/csv",
-                )
+        if saved and saved["key"] == doc_key:
+            art_df = None
+            saved_art = st.session_state.get("article_results")
+            if saved_art and saved_art["key"] == doc_key:
+                art_df = saved_art["df"]
+            render_downloads(saved["df"], "제안요청서_법령검사결과", source_label, art_df, key_prefix="doc")
 
 # ---- 탭 1: 단건 직접 입력 조회 ----
 with tab1:
     st.subheader("법령명을 입력하면 바로 조회합니다")
     col1, col2 = st.columns([3, 1])
     with col1:
-        query_name = st.text_input("법령·지침명", placeholder="예: 개인정보 보호법", key="single_query")
+        query_name = st.text_input("법령·지침명", placeholder="예: 개인정보 보호법 (약칭도 가능: 국가계약법)", key="single_query")
     with col2:
         gubun = st.selectbox("구분", ["법령", "행정규칙", "자치법규"], key="single_gubun")
 
@@ -607,38 +703,36 @@ with tab1:
             st.warning("법령·지침명을 입력해주세요.")
         else:
             with st.spinner(f"'{query_name}' 조회 중..."):
-                result = check_one(oc, gubun, query_name.strip())
+                result = check_with_hints(oc, gubun, query_name.strip(), check_upcoming=check_upcoming)
 
-            if result.get("error"):
-                st.error(f"❌ 확인필요: {result['error']}")
-                st.caption("법령명을 다시 확인하시거나, law.go.kr에서 직접 검색해보세요.")
+            label, bucket, note = classify(query_name.strip(), result)
+            official_name = result.get("name") or ""
+            if bucket in ("ok",):
+                st.success(f"{label} — {note}")
+            elif bucket in ("corrected", "alias", "renamed"):
+                st.info(f"{label} — {note}")
+            elif bucket in ("mismatch", "abolished"):
+                st.warning(f"{label} — {note}")
             else:
-                official_name = result.get("name") or ""
-                is_match = normalize_name(official_name) == normalize_name(query_name)
-                corrected_from = result.get("auto_corrected_from")
-                corrected_to = result.get("auto_corrected_to")
+                st.error(f"{label} — {note}")
+                st.caption("법령명을 다시 확인하시거나, law.go.kr에서 직접 검색해보세요.")
 
-                if is_match and not corrected_from:
-                    st.success("✅ 검색된 정식 명칭과 일치합니다.")
-                elif is_match and corrected_from:
-                    st.info(
-                        f"🔵 명칭 일치: '{corrected_from}'에서 찾지 못해 "
-                        f"'{corrected_to}'로 구분을 보정해 확인했습니다."
-                    )
-                else:
-                    st.warning(
-                        "⚠️ 명칭이 일치하지 않습니다. 개정·명칭 변경·입력 오류 가능성이 있으며, "
-                        "이 결과만으로 폐지 여부를 판단할 수 없습니다."
-                    )
+            if result.get("suggestions"):
+                st.caption("유사 검색 후보: " + " / ".join(result["suggestions"]))
 
-                if result.get("suggestions"):
-                    st.caption("유사 검색 후보: " + " / ".join(result["suggestions"]))
-
+            if not result.get("error"):
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("조회된 정식명칭", official_name or "-")
                 c2.metric("공포일자", format_date(result.get("proclaim_date")) or "-")
                 c3.metric("최신 시행일자", format_date(result.get("enforce_date")) or "-")
                 c4.metric("소관부처", result.get("dept") or "-")
+                if result.get("change_type"):
+                    st.caption(f"최근 제개정 구분: {result['change_type']}")
+                if check_upcoming:
+                    if result.get("upcoming_date"):
+                        st.warning(f"시행 예정 개정이 있습니다: {format_date(result['upcoming_date'].strftime('%Y%m%d'))} 시행")
+                    else:
+                        st.caption("확인된 시행 예정 개정은 없습니다.")
                 if result.get("url"):
                     st.link_button("국가법령정보센터 원문 열기", result["url"])
 
@@ -673,7 +767,13 @@ with tab3:
                     if article_result.get("law_url"):
                         st.link_button("국가법령정보센터 법령 원문 열기", article_result["law_url"])
                 else:
-                    st.success("법령명과 조문을 조회했습니다. 아래는 현행 조문 API 응답입니다.")
+                    art_label, art_note = classify_article(article_result)
+                    if art_label.startswith("✅"):
+                        st.success("법령명과 조문을 조회했습니다. 아래는 현행 조문 API 응답입니다.")
+                    else:
+                        st.warning(f"{art_label} — {art_note}")
+                    if article_result.get("hint"):
+                        st.info(article_result["hint"]["note"] + f" (조회 명칭: {article_result['hint']['target']})")
                     st.markdown(f"**법령:** {article_result.get('official_name') or article_result.get('law_name')}")
                     st.markdown(f"**조문:** {article_result.get('article_no')} {article_result.get('title')}")
                     d1, d2 = st.columns(2)
@@ -706,7 +806,7 @@ with tab2:
     })
     st.download_button(
         "📥 샘플 엑셀 양식 다운로드",
-        data=excel_bytes(sample_df),
+        data=excel_bytes_multi({"법령목록": sample_df}),
         file_name="법령목록_샘플.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
@@ -714,16 +814,21 @@ with tab2:
     uploaded = st.file_uploader("엑셀 또는 CSV 파일 업로드", type=["xlsx", "csv"])
 
     if uploaded is not None:
+        df = None
         try:
             if uploaded.name.endswith(".csv"):
-                df = pd.read_csv(uploaded)
+                try:
+                    df = pd.read_csv(uploaded)
+                except UnicodeDecodeError:
+                    uploaded.seek(0)
+                    df = pd.read_csv(uploaded, encoding="cp949")
             else:
                 df = pd.read_excel(uploaded)
         except Exception as e:
             st.error(f"파일을 읽지 못했습니다: {e}")
-            df = None
 
         if df is not None:
+            batch_key = f"{uploaded.name}:{uploaded.size}"
             name_col = None
             for cand in ["법령명", "법령·지침명", "법령지침명"]:
                 if cand in df.columns:
@@ -736,63 +841,22 @@ with tab2:
             else:
                 st.dataframe(df, use_container_width=True)
                 if st.button("🔍 전체 일괄 조회", type="primary", disabled=not oc):
-                    results = []
-                    progress = st.progress(0, text="조회 준비 중...")
-                    rows = df.to_dict("records")
-                    for i, row in enumerate(rows):
+                    items = []
+                    for row in df.to_dict("records"):
                         name = str(row.get(name_col, "")).strip()
-                        gubun_val = str(row.get(gubun_col, "법령")).strip() if gubun_col else "법령"
                         if not name or name == "nan":
                             continue
-                        progress.progress((i + 1) / len(rows), text=f"조회 중: {name}")
-                        r = check_one(oc, gubun_val, name)
-                        official_name = r.get("name") or ""
-                        is_match = official_name and normalize_name(official_name) == normalize_name(name)
-                        if r.get("error"):
-                            status = "검색결과 없음" if r.get("error") == "검색결과 없음" else "확인필요"
-                        elif is_match and r.get("auto_corrected_from"):
-                            status = "명칭 일치(구분 보정)"
-                        elif is_match:
-                            status = "명칭 일치"
-                        else:
-                            status = "명칭 불일치(추가 확인)"
-                        results.append({
-                            "입력명": name,
-                            "입력구분": gubun_val,
-                            "조회된정식명칭": official_name,
-                            "유사 검색 후보": " / ".join(r.get("suggestions", [])),
-                            "공포일자": format_date(r.get("proclaim_date")),
-                            "최신시행일자": format_date(r.get("enforce_date")),
-                            "소관부처": r.get("dept") or "",
-                            "공식 원문": r.get("url") or "",
-                            "검사결과": status,
-                            "비고": r.get("error", "") or "",
-                        })
-                        time.sleep(0.3)
-                    progress.empty()
+                        gubun_val = str(row.get(gubun_col, "법령")).strip() if gubun_col else "법령"
+                        items.append((name, gubun_val if gubun_val in TARGET_MAP else "법령"))
+                    if not items:
+                        st.warning("조회할 법령명이 없습니다.")
+                    else:
+                        st.session_state["batch_results"] = {
+                            "key": batch_key,
+                            "df": run_batch_check(oc, items, check_upcoming=check_upcoming),
+                        }
 
-                    result_df = pd.DataFrame(results)
-
-                    def highlight(row):
-                        if str(row["검사결과"]).startswith("명칭 일치"):
-                            return ["background-color: #D1FAE5; color: #14532D"] * len(row)
-                        elif str(row["검사결과"]).startswith("명칭 불일치"):
-                            return ["background-color: #FEE2E2; color: #7F1D1D"] * len(row)
-                        else:
-                            return ["background-color: #FEF3C7; color: #78350F"] * len(row)
-
-                    st.dataframe(
-                        result_df.style.apply(highlight, axis=1).set_properties(**{"color": "#202124"}),
-                        use_container_width=True,
-                    )
-                    st.download_button(
-                        "📥 결과 엑셀 다운로드", data=excel_bytes(result_df),
-                        file_name=f"법령체크결과_{datetime.now().strftime('%Y%m%d')}.xlsx",
-                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    )
-                    csv_data = result_df.to_csv(index=False).encode("utf-8-sig")
-                    st.download_button(
-                        "📥 결과 CSV 다운로드", data=csv_data,
-                        file_name=f"법령체크결과_{datetime.now().strftime('%Y%m%d')}.csv",
-                        mime="text/csv",
-                    )
+                saved_batch = st.session_state.get("batch_results")
+                if saved_batch and saved_batch["key"] == batch_key:
+                    render_check_results(saved_batch["df"])
+                    render_downloads(saved_batch["df"], "법령체크결과", uploaded.name, key_prefix="batch")
