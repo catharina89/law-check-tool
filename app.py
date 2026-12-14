@@ -391,7 +391,7 @@ with tab0:
                     is_match = official_name and normalize_name(official_name) == normalize_name(name)
                     if r.get("error"):
                         status = "⚠️ 확인필요"
-                        note = "국가법령정보센터에서 찾지 못했습니다. 폐지되었거나 명칭이 바뀐 법령일 수 있습니다."
+                        note = "검색 결과를 확인하지 못했습니다. 입력 명칭·구분·API 응답을 확인하고 공식 사이트에서 다시 검색하세요. 검색 실패만으로 폐지 여부를 판단할 수 없습니다."
                     elif is_match and r.get("auto_corrected_from"):
                         status = "✅ 현행"
                         note = f"{r.get('auto_corrected_to')}(으)로 확인됨"
