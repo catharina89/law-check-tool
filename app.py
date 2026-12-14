@@ -364,7 +364,7 @@ with st.sidebar:
                "최종 인용 정확성은 law.go.kr 원문으로 재확인하시기 바랍니다.")
 
 if not oc:
-    st.info("👈 왼쪽 사이드바에 API 인증키(OC)를 입력하면 조회를 시작할 수 있습니다.")
+    st.info("왼쪽 사이드바에서 API 인증 설정 상태를 확인해 주세요. 인증값은 배포환경에서 자동으로 불러옵니다.")
 
 tab0, tab1, tab2 = st.tabs([
     "📄 제안요청서 파일 검사 (권장)",
@@ -376,8 +376,8 @@ tab0, tab1, tab2 = st.tabs([
 with tab0:
     st.subheader("제안요청서 파일을 올리면 법령명을 자동으로 찾아 검사합니다")
     st.caption(
-        "문서 안의 법령·지침명을 자동으로 추출한 뒤, 국가법령정보센터와 대조하여 "
-        "**미현행(폐지·명칭변경)된 항목**을 찾아냅니다."
+        "문서 안의 법령·지침명을 추출하고 국가법령정보센터 검색 결과와 대조합니다. "
+        "명칭 불일치·검색 실패를 폐지로 단정하지 않고 추가 확인 대상으로 구분합니다."
     )
 
     doc_file = st.file_uploader(
@@ -547,14 +547,20 @@ with tab1:
                 corrected_to = result.get("auto_corrected_to")
 
                 if is_match and not corrected_from:
-                    st.success(f"✅ 일치: 입력하신 명칭이 정식 명칭과 동일합니다.")
+                    st.success("✅ 검색된 정식 명칭과 일치합니다.")
                 elif is_match and corrected_from:
                     st.info(
-                        f"🔵 일치 (구분 자동보정): '{corrected_from}'(으)로는 찾지 못해 "
-                        f"'{corrected_to}'(으)로 재검색하여 일치를 확인했습니다."
+                        f"🔵 명칭 일치: '{corrected_from}'에서 찾지 못해 "
+                        f"'{corrected_to}'로 구분을 보정해 확인했습니다."
                     )
                 else:
-                    st.warning("⚠️ 불일치: 입력명과 조회된 정식명칭이 다릅니다.")
+                    st.warning(
+                        "⚠️ 명칭이 일치하지 않습니다. 개정·명칭 변경·입력 오류 가능성이 있으며, "
+                        "이 결과만으로 폐지 여부를 판단할 수 없습니다."
+                    )
+
+                if result.get("suggestions"):
+                    st.caption("유사 검색 후보: " + " / ".join(result["suggestions"]))
 
                 c1, c2, c3, c4 = st.columns(4)
                 c1.metric("조회된 정식명칭", official_name or "-")
@@ -575,9 +581,9 @@ with tab2:
     })
     st.download_button(
         "📥 샘플 엑셀 양식 다운로드",
-        data=sample_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="법령목록_샘플.csv",
-        mime="text/csv",
+        data=excel_bytes(sample_df),
+        file_name="법령목록_샘플.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
     uploaded = st.file_uploader("엑셀 또는 CSV 파일 업로드", type=["xlsx", "csv"])
@@ -618,22 +624,23 @@ with tab2:
                         official_name = r.get("name") or ""
                         is_match = official_name and normalize_name(official_name) == normalize_name(name)
                         if r.get("error"):
-                            status = "확인필요"
+                            status = "검색결과 없음" if r.get("error") == "검색결과 없음" else "확인필요"
                         elif is_match and r.get("auto_corrected_from"):
-                            status = "일치(구분보정)"
+                            status = "명칭 일치(구분 보정)"
                         elif is_match:
-                            status = "일치"
+                            status = "명칭 일치"
                         else:
-                            status = "불일치"
+                            status = "명칭 불일치(추가 확인)"
                         results.append({
                             "입력명": name,
                             "입력구분": gubun_val,
                             "조회된정식명칭": official_name,
+                            "유사 검색 후보": " / ".join(r.get("suggestions", [])),
                             "공포일자": format_date(r.get("proclaim_date")),
                             "최신시행일자": format_date(r.get("enforce_date")),
                             "소관부처": r.get("dept") or "",
                             "공식 원문": r.get("url") or "",
-                            "일치여부": status,
+                            "검사결과": status,
                             "비고": r.get("error", "") or "",
                         })
                         time.sleep(0.3)
@@ -642,14 +649,12 @@ with tab2:
                     result_df = pd.DataFrame(results)
 
                     def highlight(row):
-                        if row["일치여부"] == "일치":
-                            return ["background-color: #C6EFCE"] * len(row)
-                        elif row["일치여부"] == "일치(구분보정)":
-                            return ["background-color: #BDD7EE"] * len(row)
-                        elif row["일치여부"] == "불일치":
-                            return ["background-color: #FFC7CE"] * len(row)
+                        if str(row["검사결과"]).startswith("명칭 일치"):
+                            return ["background-color: #D1FAE5; color: #14532D"] * len(row)
+                        elif str(row["검사결과"]).startswith("명칭 불일치"):
+                            return ["background-color: #FEE2E2; color: #7F1D1D"] * len(row)
                         else:
-                            return ["background-color: #FFEB9C"] * len(row)
+                            return ["background-color: #FEF3C7; color: #78350F"] * len(row)
 
                     st.dataframe(
                         result_df.style.apply(highlight, axis=1).set_properties(**{"color": "#202124"}),
