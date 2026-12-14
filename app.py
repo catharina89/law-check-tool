@@ -74,31 +74,23 @@ def parse_search_result(xml_bytes):
     if total_count is not None and total_count.strip() == "0":
         return {"error": "검색결과 없음"}
 
-    first_item = None
-    for tag in ["law", "admrul", "ordin"]:
-        items = root.findall(f".//{tag}")
-        if items:
-            first_item = items[0]
-            break
-    if first_item is None:
-        children = list(root)
-        if children:
-            for child in children[1:]:
-                if list(child):
-                    first_item = child
-                    break
-    if first_item is None:
-        return {"error": "응답 구조를 해석하지 못함"}
-
-    name = find_first_text(first_item, ["법령명한글", "행정규칙명", "자치법규명", "법령명"])
-    proclaim_date = find_first_text(first_item, ["공포일자"])
-    enforce_date = find_first_text(first_item, ["시행일자"])
-    dept = find_first_text(first_item, ["소관부처명", "소관부처"])
-
-    return {
-        "name": name, "proclaim_date": proclaim_date,
-        "enforce_date": enforce_date, "dept": dept, "error": None,
-    }
+    items = []
+    for item in root.iter():
+        local_name = item.tag.split("}")[-1].lower()
+        if local_name not in {"law", "admrul", "ordin"}:
+            continue
+        name = find_first_text(item, ["법령명한글", "행정규칙명", "자치법규명", "법령명"])
+        if name:
+            items.append({
+                "name": name,
+                "proclaim_date": find_first_text(item, ["공포일자"]),
+                "enforce_date": find_first_text(item, ["시행일자"]),
+                "dept": find_first_text(item, ["소관부처명", "소관부처"]),
+                "url": find_first_text(item, ["법령상세링크", "행정규칙상세링크", "자치법규상세링크"]),
+            })
+    if not items:
+        return {"error": "검색결과가 없거나 응답 구조를 해석하지 못함"}
+    return {**items[0], "candidates": items, "error": None}
 
 
 def format_date(raw):
@@ -224,6 +216,17 @@ def read_document_text(uploaded_file):
         except Exception as e:
             return None, f"docx 파일을 읽지 못했습니다: {e}"
 
+    if name.endswith(".pdf"):
+        try:
+            from pypdf import PdfReader
+            pdf = PdfReader(io.BytesIO(raw_bytes))
+            extracted = "\n".join(page.extract_text() or "" for page in pdf.pages).strip()
+            if not extracted:
+                return None, "PDF에서 텍스트를 추출하지 못했습니다. 이미지 스캔 PDF는 현재 지원하지 않습니다."
+            return extracted, None
+        except Exception as e:
+            return None, f"PDF 파일을 읽지 못했습니다: {e}"
+
     if name.endswith(".hwpx") or name.endswith(".hwp"):
         from hwp_reader import extract_text_auto
         text, err = extract_text_auto(raw_bytes, uploaded_file.name)
@@ -240,7 +243,7 @@ def read_document_text(uploaded_file):
 
 
 def _search_one_target(oc, target, query_name):
-    params = {"OC": oc, "target": target, "type": "XML", "query": query_name, "display": 5}
+    params = {"OC": oc, "target": target, "type": "XML", "query": query_name, "display": 30}
     try:
         raw = http_get(SEARCH_URL, params)
     except Exception as e:
@@ -252,30 +255,31 @@ def check_one(oc, gubun, query_name):
     """지정 구분으로 우선 검색, 불일치/실패 시 다른 구분으로 자동 재시도."""
     primary_target = TARGET_MAP.get(gubun, "law")
     primary_result = _search_one_target(oc, primary_target, query_name)
-    primary_ok = (
-        not primary_result.get("error")
-        and primary_result.get("name")
-        and normalize_name(primary_result["name"]) == normalize_name(query_name)
-    )
-    if primary_ok:
-        primary_result["matched_target"] = primary_target
-        return primary_result
+    def exact_candidate(result):
+        for candidate in result.get("candidates", []):
+            if normalize_name(candidate.get("name")) == normalize_name(query_name):
+                return candidate
+        if result.get("name") and normalize_name(result["name"]) == normalize_name(query_name):
+            return result
+        return None
+
+    exact = exact_candidate(primary_result)
+    if exact:
+        return {**primary_result, **exact, "matched_target": primary_target}
 
     other_targets = [t for t in ("law", "admrul", "ordin") if t != primary_target]
     for alt_target in other_targets:
         alt_result = _search_one_target(oc, alt_target, query_name)
-        alt_ok = (
-            not alt_result.get("error")
-            and alt_result.get("name")
-            and normalize_name(alt_result["name"]) == normalize_name(query_name)
-        )
-        if alt_ok:
-            alt_result["matched_target"] = alt_target
-            alt_result["auto_corrected_from"] = GUBUN_LABELS.get(primary_target, primary_target)
-            alt_result["auto_corrected_to"] = GUBUN_LABELS.get(alt_target, alt_target)
-            return alt_result
+        exact = exact_candidate(alt_result)
+        if exact:
+            return {
+                **alt_result, **exact, "matched_target": alt_target,
+                "auto_corrected_from": GUBUN_LABELS.get(primary_target, primary_target),
+                "auto_corrected_to": GUBUN_LABELS.get(alt_target, alt_target),
+            }
 
     primary_result["matched_target"] = primary_target
+    primary_result["exact_match"] = False
     return primary_result
 
 
@@ -327,8 +331,8 @@ with tab0:
 
     doc_file = st.file_uploader(
         "제안요청서 파일 업로드",
-        type=["hwp", "hwpx", "docx", "txt"],
-        help="한글(hwp/hwpx), 워드(docx), 텍스트(txt) 파일을 지원합니다.",
+        type=["hwp", "hwpx", "docx", "pdf", "txt"],
+        help="한글(hwp/hwpx), 워드(docx), 텍스트 PDF, TXT 파일을 지원합니다. 이미지 스캔 PDF는 제외됩니다.",
         key="doc_upload",
     )
 
@@ -403,6 +407,7 @@ with tab0:
                         "현행 정식명칭": official_name,
                         "최신 시행일자": format_date(r.get("enforce_date")),
                         "소관부처": r.get("dept") or "",
+                        "공식 원문": r.get("url") or "",
                         "조치 안내": note,
                     })
                     time.sleep(0.3)
@@ -488,6 +493,8 @@ with tab1:
                 c2.metric("공포일자", format_date(result.get("proclaim_date")) or "-")
                 c3.metric("최신 시행일자", format_date(result.get("enforce_date")) or "-")
                 c4.metric("소관부처", result.get("dept") or "-")
+                if result.get("url"):
+                    st.link_button("국가법령정보센터 원문 열기", result["url"])
 
 # ---- 탭 2: 엑셀 업로드로 일괄 조회 ----
 with tab2:
@@ -557,6 +564,7 @@ with tab2:
                             "공포일자": format_date(r.get("proclaim_date")),
                             "최신시행일자": format_date(r.get("enforce_date")),
                             "소관부처": r.get("dept") or "",
+                            "공식 원문": r.get("url") or "",
                             "일치여부": status,
                             "비고": r.get("error", "") or "",
                         })
