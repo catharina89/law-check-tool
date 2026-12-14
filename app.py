@@ -10,6 +10,7 @@
 배포: Streamlit Community Cloud에 이 저장소를 연결하면 자동 배포됩니다.
 """
 import io
+import os
 import re
 import time
 import urllib.parse
@@ -292,22 +293,28 @@ st.caption("국가법령정보센터(law.go.kr) Open API를 실시간으로 조�
 
 with st.sidebar:
     st.header("⚙️ 설정")
+    # 인증값은 소스코드나 화면에 노출하지 않고 배포환경의 Secrets/환경변수에서만 읽습니다.
     try:
-        default_oc = st.secrets.get("LAW_API_OC", "")
+        secret_oc = st.secrets.get("LAW_API_OC", "")
     except Exception:
-        default_oc = ""
-    oc = st.text_input(
-        "API 인증키 (OC)",
-        value=default_oc,
-        help="law.go.kr OPEN API 신청 시 직접 지정한 인증키(OC) 값을 입력하세요.",
-    )
+        secret_oc = ""
+    oc = str(secret_oc or os.getenv("LAW_API_OC", "")).strip()
+    if oc:
+        st.success("국가법령정보센터 API 인증 설정이 확인되었습니다.")
+    else:
+        st.warning(
+            "API 인증 설정이 필요합니다. Streamlit Cloud의 앱 설정 > Secrets에 "
+            + 'LAW_API_OC = "발급받은 OC 값"을 등록해 주세요.'
+        )
     st.markdown("---")
-    st.markdown(
-        "**OC 발급 방법**\n"
-        "1. [law.go.kr](https://www.law.go.kr) 회원가입\n"
-        "2. OPEN API 신청 메뉴에서 활용신청\n"
-        "3. 원하는 인증키(OC) 값을 직접 입력 후 신청 (자동승인)"
-    )
+    with st.expander("OC 인증값 설정 방법"):
+        st.markdown(
+            "1. Streamlit Community Cloud에서 이 앱의 Settings를 엽니다.\\n"
+            "2. Secrets 항목에 LAW_API_OC 값을 등록합니다.\\n"
+            "3. 앱을 재실행하면 인증값이 자동으로 적용됩니다.\\n\\n"
+            "인증값은 GitHub 소스코드에 직접 입력하지 마세요."
+        )
+    st.markdown("---")
     st.markdown("---")
     st.caption("💡 이 도구는 참고용 자동 체크이며, "
                "최종 인용 정확성은 law.go.kr 원문으로 재확인하시기 바랍니다.")
