@@ -7,7 +7,8 @@
 - **시행일자·공포일자·소관부처**와 공포됐지만 아직 시행 전인 **시행 예정 개정(D-day)**
 - 인용한 **제N조 제N항 제N호**가 실제 조문 구조에 존재하는지, 삭제·변경 표시가 있는지
 - **법률 → 시행령 → 시행규칙** 체계와 위임 조문, 직전 시행본과의 **조문 단위 신구 비교**
-- 결과를 **엑셀(다중 시트)·CSV·Markdown·HTML·JSON**으로 내려받기
+- 결과를 **인터랙티브 차트**(상태 도넛·인용 트리맵·시행예정 타임라인·법령 관계망)와
+  **신구법 Diff 뷰어**로 보여 주고, **엑셀(다중 시트)·CSV·Markdown·HTML·JSON**으로 내려받기
 
 > 이 도구는 참고용 자동 점검 도구입니다. 검색 실패나 명칭 불일치만으로 폐지 여부를 단정하지 않으며,
 > 시행일·개정 연혁·조문의 실제 적용 여부는 반드시 국가법령정보센터 공식 원문에서 최종 확인하세요.
@@ -19,11 +20,12 @@
 | 탭 | 하는 일 |
 |---|---|
 | 🏠 **시작/요약** | 최근 검사 결과 요약, 샘플 법령 6건 즉시 검사, 각 탭으로 이동 |
-| 📄 **문서 검사** | 한글·워드·PDF 등 **여러 파일**을 올리면 법령명·조문·별표 인용을 자동 추출하고 일괄 검사. 파일별 읽기 결과·추출 목록 편집 |
+| 📄 **문서 검사** | 한글·워드·PDF 등 **여러 파일**을 올리면 법령명·조문·별표 인용을 자동 추출하고 일괄 검사. 파일별 읽기 결과·추출 목록 편집, 결과 차트 요약 |
+| 📈 **대시보드** | 최근 결과를 **KPI 카드·상태 도넛·언급 순위·법령→조문 트리맵·시행예정 타임라인·인용 관계망**으로 한 화면에. 상태 필터·빠른 검색·조치 항목 드릴다운 |
 | 🔗 **인용 조문 검증** | 「법령명」 제N조 제N항 제N호를 실제 조문 구조와 대조(항·호 불일치, 삭제 조문 표시) |
-| 🔎 **법령 조회** | 단건 조회(정식명칭·시행 예정·폐지·별표·위임법령·연혁·관련 조례), **본문 키워드로 법령 찾기** |
+| 🔎 **법령 조회** | 단건 조회(정식명칭·시행 예정·폐지·별표·위임법령·연혁·관련 조례), **본문 키워드로 법령 찾기**, 시행예정 D-day 타임라인 |
 | ⚖️ **조문 조회** | 조문 본문·항·호·목 구조, 조문 시행일·변경 표시, 조문 개정 이력 |
-| 🏛️ **법령 체계·신구 비교** | 법률→시행령→시행규칙 존재·시행일, 위임조문 3단비교, 직전 시행본과 조문 비교, 법제처 신구법 대조표 |
+| 🏛️ **법령 체계·신구 비교** | 법률→시행령→시행규칙 존재·시행일과 **관계망 그래프**, 위임조문 3단비교, 직전 시행본과 조문 비교, **신구 조문 Diff 뷰어**(추가 초록·삭제 빨강), 법제처 신구법 대조표 |
 | 📊 **엑셀 일괄** | '법령명' 컬럼이 있는 엑셀/CSV를 올려 일괄 조회(구분 자동 추정) |
 | ❓ **도움말** | 상태 색상 의미, 지원 형식, FAQ, API·오픈소스 출처, 변경 이력 |
 
@@ -127,8 +129,8 @@ streamlit run app.py
 
 ```bash
 pip install -r requirements-dev.txt
-pytest            # 144개 테스트 (네트워크 호출 없음)
-ruff check .      # 정적 검사
+pytest            # 207개 테스트 (네트워크 호출 없음)
+ruff check .      # 정적 검사 (ruff.toml 기준)
 ```
 
 - `tests/test_xmlparse.py` — lawSearch/lawService/thdCmp/oldAndNew/목록형 XML 파싱(표본 응답 사용)
@@ -136,9 +138,11 @@ ruff check .      # 정적 검사
 - `tests/test_httpclient.py` — 재시도·레이트리밋·인증 실패·HTML/빈 응답·캐시
 - `tests/test_api.py` — target별 파라미터(`nw`, `search=2`, `JO` 변환), `lawjosub` 실패 시 본문 폴백
 - `tests/test_verify.py` — 명칭·조문 판정, 시행 예정 정렬, 신구 비교, 법령 체계
-- `tests/test_report.py` — 엑셀 다중 시트·상태 색상·수식 인젝션 방지, Markdown/HTML/JSON
+- `tests/test_report.py` — 엑셀 다중 시트·상태 색상·수식 인젝션 방지, Markdown/HTML/JSON(차트 요약 포함)
+- `tests/test_charts.py` — 상태 분포·인용 순위·트리맵·타임라인·관계망 그림과 빈 데이터 방어
+- `tests/test_ui.py` — KPI 카드·배지·빈 상태·막대 목록·단어 단위 Diff, HTML 이스케이프
 - `tests/test_textio.py` — 인코딩·docx·hwpx·PDF(스캔)·CSV·HTML 추출
-- `tests/test_app.py` — Streamlit `AppTest`로 앱 렌더링·붙여넣기 추출 흐름 확인
+- `tests/test_app.py` — Streamlit `AppTest`로 앱 렌더링·붙여넣기 추출 흐름·대시보드 빈 상태 확인
 - `tests/test_app_flow.py` — 가짜 API로 문서 검사 → 조문 검증 → 다운로드까지 전체 흐름 실행
 
 ---
@@ -156,9 +160,12 @@ lawcheck/
   xmlparse.py                법제처 XML 관용 파서
   api.py                     target별 API 래퍼
   verify.py                  명칭·조문·체계·신구 비교 판정 로직
+  charts.py                  인터랙티브 시각화(도넛·막대·트리맵·타임라인·관계망, Plotly)
+  ui.py                      커스텀 CSS·KPI 카드·상태 배지·빈 상태·신구 Diff HTML
   report.py                  DataFrame·엑셀·CSV·Markdown·HTML·JSON 출력
   utils.py                   날짜·문자열 소도구
 law_utils.py, hwp_reader.py  v2 호환 계층(이전 이름 그대로 동작)
+ruff.toml                    정적 검사(ruff) 기준
 samples/                     체험용 가상 제안요청서 발췌문
 tests/                       pytest 테스트(네트워크 불필요)
 ```
@@ -186,6 +193,11 @@ tests/                       pytest 테스트(네트워크 불필요)
 | [ChangooLee/mcp-kr-legislation](https://github.com/ChangooLee/mcp-kr-legislation) | target 카탈로그(`lawjosub`·`lsDelegated`·`lsAbrv`·`datDel`·`licbyl` 등), 목록/본문 endpoint 구분 |
 | [legalize-kr/legalize-pipeline](https://github.com/legalize-kr/legalize-pipeline) | 법령 수집·정규화 파이프라인 아이디어 |
 | [SeoNaRu/lexguard-mcp](https://github.com/SeoNaRu/lexguard-mcp), [herrozim-ship-it/yureong](https://github.com/herrozim-ship-it/yureong) | 인용(환각) 검증 UX — "검색 0건을 곧 폐지로 낙인하지 않는다"는 원칙 |
+| [arnaudmiribel/streamlit-extras](https://github.com/arnaudmiribel/streamlit-extras) | 카드형 KPI 요약·상태 배지(pill) 등 Streamlit UI 조각 패턴 |
+| [plotly/dash-sample-apps](https://github.com/plotly/dash-sample-apps) · [plotly/plotly.py](https://github.com/plotly/plotly.py) | 대시보드형 카드 배치, 트리맵·타임라인 차트 구성, Plotly 인터랙션 |
+| [WestHealth/pyvis](https://github.com/WestHealth/pyvis) | 네트워크 그래프의 노드·엣지 표현(물리엔진 없이 좌표 계산으로 Plotly에 구현) |
+| [google/diff-match-patch](https://github.com/google/diff-match-patch) · [rtfpessoa/diff2html](https://github.com/rtfpessoa/diff2html) | 단어 단위 diff 비교 원리와 추가(초록)·삭제(빨강 취소선) 렌더링 방식 |
+| [PablocFonseca/streamlit-aggrid](https://github.com/PablocFonseca/streamlit-aggrid) | 표의 빠른 필터·검색 UX |
 | [python-docx](https://github.com/python-openxml/python-docx) · [pypdf](https://github.com/py-pdf/pypdf) · [olefile](https://github.com/decalage2/olefile) · [openpyxl](https://openpyxl.readthedocs.io) | 문서 파싱·엑셀 출력 |
 | [Streamlit](https://streamlit.io) | 웹 UI |
 
@@ -194,6 +206,17 @@ HWP/HWPX 파서는 외부 라이브러리 없이 표준 라이브러리(zipfile�
 ---
 
 ## 9. 변경 이력
+
+### v3.1.0 (2026-12-15)
+- **시각화 모듈 신설**(`lawcheck/charts.py`, Plotly): 검증 상태 도넛·수평 막대, 문서 내 언급 순위,
+  **법령→조문 인용 트리맵**, **시행예정 D-day 타임라인**(임박도 색·오늘 기준선), **법률→시행령→시행규칙
+  관계망**, **문서→법령→조문 인용 관계망**(외부 그래프 라이브러리 없이 좌표 계산)
+- **UI 모듈 신설**(`lawcheck/ui.py`): 커스텀 CSS(KPI 카드·상태 배지 pill·카드 경계·표 가독성·
+  빈 상태 안내), KPI 카드·범례·막대 목록, **신구법 단어 단위 Diff 뷰어**(추가 초록·삭제 빨강 취소선)
+- **📈 대시보드 탭**: 최근 결과 요약 카드 + 차트 4종 + 상태 필터·빠른 검색·조치 항목 드릴다운
+- 문서 검사·법령 조회·조문 검증·법령 체계 화면에 차트·관계망·Diff 삽입, HTML 보고서에
+  KPI 카드·상태 분포·인용 순위·시행 임박도·Diff 반영
+- `plotly` 의존성 추가(`requirements.txt`), `ruff.toml`로 정적 검사 기준 명시, 테스트 207개
 
 ### v3.0.0 (2026-12-15)
 - 로직을 `lawcheck/` 패키지로 분리하고 단위 테스트 144개 추가

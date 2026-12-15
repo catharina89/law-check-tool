@@ -100,5 +100,28 @@ def test_sample_document_button(monkeypatch):
     assert metrics.get("찾은 조문 인용") == "12건"
 
 
+def test_results_render_charts_cards_and_drilldown(patched_api):
+    """검사 후 요약 카드·KPI·차트·드릴다운이 모두 그려지고 오류가 없다."""
+    at = AppTest.from_file(APP, default_timeout=180)
+    at.run()
+    paste = next(t for t in at.text_area if "붙여넣" in (t.label or ""))
+    paste.set_value("1. 「개인정보 보호법」 제29조 제1항 제1호\n2. 「전자정부법」 제45조\n3. 「가상없는법」")
+    at.run()
+    next(b for b in at.button if "전체 검사 시작" in (b.label or "")).click().run()
+    assert not at.exception, [e.value for e in at.exception]
+
+    # 차트(도넛·언급 순위·조문 상태·인용 순위)가 그려진다
+    assert len(at.get("plotly_chart")) >= 3
+
+    body = " ".join(str(m.value) for m in at.markdown)
+    assert "lc-kpi-grid" in body
+    assert "lc-pills" in body
+    assert "lc-section" in body
+
+    # 대시보드 드릴다운: 조치 필요 항목 선택 위젯
+    assert any("항목 선택" in (s.label or "") for s in at.selectbox)
+    assert any("빠른 검색" in (t.label or "") for t in at.text_input)
+
+
 def AutodocRun():
     return AppTest.from_file(APP, default_timeout=180)

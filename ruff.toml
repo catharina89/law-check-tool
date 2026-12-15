@@ -1,0 +1,8 @@
+# ruff 설정 — 이 저장소의 정적 검사 기준을 명시한다.
+# pyflakes(F)·pycodestyle 오류(E4/E7/E9)·공백 경고(W6)만 본다(취향성 규칙은 켜지 않는다).
+target-version = "py310"
+line-length = 88
+
+[lint]
+select = ["E4", "E7", "E9", "F", "W6"]
+ignore = ["E501"]

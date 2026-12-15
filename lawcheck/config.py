@@ -7,7 +7,7 @@ lawcheck.config — 상수·사전·상태 정의
 from __future__ import annotations
 
 APP_NAME = "제안요청서 법령·지침 최신화 체크 도구"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 
 # ------------------------------------------------------------------
 # 국가법령정보센터 Open API

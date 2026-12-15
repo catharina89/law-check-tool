@@ -15,6 +15,8 @@ import pandas as pd
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from . import charts as CH
+from . import ui as U
 from .config import APP_NAME, APP_VERSION, DISCLAIMER, STATUS_STYLE
 from .utils import format_date, now_kst, truncate
 
@@ -354,7 +356,8 @@ def build_markdown(names: list, articles: list, *, source: str = "", upcoming: l
 
 
 def build_html(names: list, articles: list, *, source: str = "", upcoming: list | None = None,
-               system: dict | None = None, diff: dict | None = None) -> str:
+               system: dict | None = None, diff: dict | None = None,
+               citations: list | None = None) -> str:
     meta = report_meta(source)
     name_df = names_dataframe(names)
     article_df = articles_dataframe(articles)
@@ -387,6 +390,41 @@ def build_html(names: list, articles: list, *, source: str = "", upcoming: list 
     } for c in problems]) if problems else pd.DataFrame()
 
     sections = []
+    if names or articles:
+        ok_count = sum(1 for c in (names or []) if getattr(c, "is_ok", False))
+        problem_count = sum(1 for c in (names or []) if getattr(c, "needs_action", False))
+        article_problems = sum(1 for a in (articles or []) if getattr(a, "is_problem", False))
+        cards = []
+        if names:
+            cards += [
+                {"label": "검사 건수", "value": f"{len(names)}건", "tone": "navy"},
+                {"label": "정상 확인", "value": f"{ok_count}건", "hint": "일치·보정·약칭", "tone": "ok"},
+                {"label": "조치 필요", "value": f"{problem_count}건",
+                 "hint": "불일치·폐지·미확인", "tone": "bad" if problem_count else "ok"},
+            ]
+        if articles:
+            cards += [
+                {"label": "조문 검증", "value": f"{len(articles)}건", "tone": "info"},
+                {"label": "조문 문제", "value": f"{article_problems}건",
+                 "hint": "변경·삭제·불일치", "tone": "warn" if article_problems else "ok"},
+            ]
+        if upcoming:
+            cards.append({"label": "시행 예정 개정", "value": f"{len(upcoming)}건", "tone": "info"})
+        body = [U.kpi_cards(cards)]
+        if names:
+            body.append("<div class='lc-section'>검증 상태 분포</div>" + U.bar_list(CH.status_rows(names)))
+        if articles:
+            body.append("<div class='lc-section'>조문 검증 상태</div>" + U.bar_list(CH.article_rows(articles)))
+        if citations:
+            cites = CH.law_counts(citations)[:10]
+            if cites:
+                body.append("<div class='lc-section'>법령별 인용 조문 수</div>" + U.bar_list(
+                    [{"label": law, "count": n, "color": "#3B5A94"} for law, n in cites]))
+        if upcoming:
+            urg = CH.timeline_legend_rows(upcoming)
+            if urg:
+                body.append("<div class='lc-section'>시행 예정 임박도</div>" + U.bar_list(urg))
+        sections.append("".join(body))
     if names:
         sections.append("<h2>요약</h2><ul>"
                         f"<li>검사한 법령·지침 <b>{len(names)}건</b></li>{summary_items}"
@@ -403,7 +441,10 @@ def build_html(names: list, articles: list, *, source: str = "", upcoming: list 
     if system and system.get("nodes"):
         sections.append("<h2>법령 체계</h2>" + table_html(system_dataframe(system["nodes"])))
     if diff and diff.get("changes"):
-        sections.append("<h2>신구 조문 비교</h2>" + table_html(diff_dataframe(diff["changes"]), 80))
+        sections.append("<h2>신구 조문 비교</h2>" + table_html(diff_dataframe(diff["changes"]), 80)
+                        + U.diff_cards(diff["changes"], limit=30))
+    elif diff:
+        sections.append("<h2>신구 조문 비교</h2>" + table_html(diff_dataframe(diff.get("changes") or []), 80))
 
     return f"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8">
@@ -420,6 +461,7 @@ def build_html(names: list, articles: list, *, source: str = "", upcoming: list 
  .muted{{color:#6b7280;font-size:12px}}
  .status{{font-weight:600}}
  footer{{margin-top:32px;padding-top:12px;border-top:1px solid #e5e7eb;color:#6b7280;font-size:11px}}
+{U.REPORT_CSS}
  @media print{{body{{margin:12mm}} h2{{page-break-after:avoid}} table{{page-break-inside:auto}}}}
 </style></head><body>
 <h1>{html_lib.escape(meta['title'])}</h1>

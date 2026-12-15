@@ -57,3 +57,19 @@ def test_help_tab_lists_open_sources(monkeypatch):
     body = "\n".join(str(m.value) for m in at.markdown)
     assert "korean-law-mcp" in body
     assert "law.go.kr" in body
+    # UI·시각화 참고 오픈소스도 도움말에 남긴다
+    assert "streamlit-extras" in body
+    assert "diff2html" in body
+
+
+def test_dashboard_tab_has_empty_state_without_result(monkeypatch):
+    monkeypatch.delenv("LAW_API_OC", raising=False)
+    at = AppTest.from_file(APP, default_timeout=120)
+    at.run()
+    assert not at.exception, [e.value for e in at.exception]
+    assert any("대시보드" in (t.label or "") for t in at.tabs)
+    body = "\n".join(str(m.value) for m in at.markdown)
+    assert "lc-empty" in body
+    assert "아직 검사 결과가 없습니다" in body
+    # 결과가 없어도 차트 자리에 빈 상태 카드를 보여 준다
+    assert at.get("plotly_chart") == []

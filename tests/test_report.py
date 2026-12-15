@@ -180,6 +180,20 @@ def test_markdown_and_html_with_system_and_diff():
     assert "법령 체계" in html and "신구 조문 비교" in html
 
 
+def test_html_report_has_visual_summary():
+    html = R.build_html(
+        sample_names(), sample_articles(), source="문서",
+        upcoming=[item("개인정보 보호법", enforce_date="20270101")],
+        citations=[{"law": "개인정보 보호법", "label": "제29조"}],
+        diff={"changes": [{"조문": "제2조", "구분": "변경", "이전": "구", "현행": "새"}]},
+    )
+    assert "<!doctype html>" in html
+    assert "lc-kpi-grid" in html          # 요약 KPI 카드
+    assert "lc-bar-row" in html           # 상태 분포 막대
+    assert "lc-diff-card" in html         # 신구 Diff 카드
+    assert "lc-ins" in html and "lc-del" in html
+
+
 def test_markdown_with_partial_diff_does_not_crash():
     diff = {"changes": [{"조문": "제1조", "구분": "변경", "현행": "새", "이전": "구"}]}
     md = R.build_markdown([], [], source="x", diff=diff)

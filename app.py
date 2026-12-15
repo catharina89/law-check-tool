@@ -18,7 +18,9 @@ import os
 import pandas as pd
 import streamlit as st
 
+from lawcheck import charts as C
 from lawcheck import report as R
+from lawcheck import ui as U
 from lawcheck.api import LawApi
 from lawcheck.config import (
     APP_NAME, APP_VERSION, DISCLAIMER, KNOWN_ABOLISHED, KNOWN_RENAMES, LAW_ALIASES, STATUS_STYLE,
@@ -56,24 +58,10 @@ def _w() -> dict:
 
 W = _w()
 
-st.markdown(
-    """
-<style>
-  [data-testid="stDataFrame"] { color: #1f2937; }
-  [data-testid="stDataFrame"] div[role="gridcell"] { color: #1f2937 !important; }
-  [data-testid="stDataFrame"] a { color: #075985 !important; }
-  div[data-testid="stMetricValue"] { font-size: 1.25rem; }
-  .lc-badge {
-      display:inline-block; padding:2px 8px; border-radius:999px;
-      font-size:0.78rem; font-weight:600; margin-right:4px;
-  }
-  .lc-small { font-size:0.82rem; color:#6b7280; }
-  .lc-note { background:#f8fafc; border-left:3px solid #1F3864; padding:8px 12px;
-             border-radius:4px; font-size:0.86rem; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
+# 시각화(Plotly) 공통 설정은 lawcheck.charts 한 곳에서 관리한다.
+CHART_CONFIG = C.PLOTLY_CONFIG
+
+st.markdown(U.CSS, unsafe_allow_html=True)
 
 SAMPLE_LAWS = [
     "개인정보 보호법",
@@ -128,6 +116,108 @@ def _doc_key(text: str) -> str:
 
 
 # ------------------------------------------------------------------
+# 시각화 · 요약 카드 도우미
+# ------------------------------------------------------------------
+def _chart(fig, key: str, container=None) -> bool:
+    """그림이 있으면 그 자리에 그린다(그릴 것이 없으면 False).
+
+    theme=None: Streamlit 기본 테마가 아닌 차트 자체 스타일(색·글꼴)을 그대로 쓴다.
+    """
+    if fig is None:
+        return False
+    (container or st).plotly_chart(fig, key=key, config=CHART_CONFIG, theme=None, **W)
+    return True
+
+
+def _empty_card(title: str, body: str = "", icon: str = "📊") -> None:
+    st.markdown(U.empty_state(title, body, icon), unsafe_allow_html=True)
+
+
+def _upcoming_rows(checks: list) -> list[dict]:
+    """법령별 시행 예정 개정을 법령명과 함께 한 줄씩 펼친다(차트·표 공용)."""
+    rows = []
+    for c in checks or []:
+        for u in getattr(c, "upcoming", []) or []:
+            row = dict(u)
+            row["name"] = row.get("name") or getattr(c, "official_name", "") or getattr(c, "input_name", "")
+            rows.append(row)
+    return rows
+
+
+def kpi_html(checks: list, articles: list | None = None,
+             upcoming: list | None = None) -> str:
+    """검사 결과를 카드 그리드로 요약한다(지표 위젯과 별개로 바로 읽히는 요약)."""
+    checks = checks or []
+    cards = []
+    if checks:
+        cards.append({"label": "검사 건수", "value": f"{len(checks)}건", "tone": "navy"})
+        ok = sum(1 for c in checks if getattr(c, "is_ok", False))
+        bad = sum(1 for c in checks if getattr(c, "needs_action", False))
+        cards += [
+            {"label": "정상 확인", "value": f"{ok}건", "hint": "일치·약칭·보정", "tone": "ok"},
+            {"label": "조치 필요", "value": f"{bad}건", "hint": "불일치·폐지·미확인",
+             "tone": "bad" if bad else "ok"},
+        ]
+    if articles:
+        ap = sum(1 for a in articles if getattr(a, "is_problem", False))
+        cards += [
+            {"label": "조문 검증", "value": f"{len(articles)}건", "tone": "info"},
+            {"label": "조문 문제", "value": f"{ap}건", "hint": "변경·삭제·불일치",
+             "tone": "warn" if ap else "ok"},
+        ]
+    if upcoming:
+        cards.append({"label": "시행 예정 개정", "value": f"{len(upcoming)}건",
+                      "hint": f"30일 이내 {C.soon_count(upcoming)}건", "tone": "info"})
+    return U.kpi_cards(cards)
+
+
+def _latest_result() -> dict:
+    """가장 최근 검사 결과를 한 가지 형태로 돌려준다(문서 → 일괄 → 샘플 순)."""
+    doc = st.session_state.get("doc_result")
+    if doc and doc.get("names"):
+        return {"source": doc.get("source", "문서"), "names": doc["names"],
+                "articles": doc.get("articles") or [],
+                "citations": doc.get("citations") or [], "when": doc.get("when", "")}
+    batch = st.session_state.get("batch_result")
+    if batch and batch.get("names"):
+        return {"source": batch.get("source", "엑셀 목록"), "names": batch["names"],
+                "articles": [], "citations": [], "when": batch.get("when", "")}
+    cite = st.session_state.get("cite_result")
+    if cite:
+        return {"source": "인용 조문 직접 검증", "names": [], "articles": cite,
+                "citations": [], "when": ""}
+    sample = st.session_state.get("sample_result")
+    if sample:
+        return {"source": "샘플(내장 목록)", "names": sample, "articles": [],
+                "citations": [], "when": ""}
+    return {}
+
+
+def render_visuals(checks: list, articles: list | None = None, citations: list | None = None,
+                   upcoming: list | None = None, key: str = "vis") -> None:
+    """결과 화면 공통 시각화 묶음(도넛·언급 순위·조문 상태·시행 타임라인)."""
+    left, right = st.columns(2)
+    with left:
+        if not _chart(C.donut_status(checks), f"{key}_donut"):
+            _empty_card("상태 분포를 그릴 결과가 없습니다", "검사를 실행하면 상태별 분포가 보입니다")
+    with right:
+        if not _chart(C.bar_mentions(checks), f"{key}_mentions"):
+            _empty_card("문서 내 언급 순위가 없습니다",
+                        "문서를 올려 검사하면 문서 안에서 자주 인용된 법령을 보여 줍니다", "📄")
+    if articles or citations:
+        left2, right2 = st.columns(2)
+        with left2:
+            if not _chart(C.bar_articles(articles), f"{key}_art"):
+                _empty_card("조문 검증 결과가 없습니다", "인용 조문을 함께 검증하면 상태가 표시됩니다")
+        with right2:
+            if not _chart(C.bar_citations(citations), f"{key}_cites"):
+                _empty_card("인용 조문 통계가 없습니다", "「법령명」 제N조 형태로 인용된 구절을 자동으로 찾습니다")
+    if upcoming:
+        if not _chart(C.timeline_upcoming(upcoming), f"{key}_timeline"):
+            _empty_card("시행 예정 개정이 없습니다", "공포 후 아직 시행 전인 개정이 확인되지 않았습니다", "🗓️")
+
+
+# ------------------------------------------------------------------
 # 공용 렌더링
 # ------------------------------------------------------------------
 def _styled(df: pd.DataFrame, status_col: str = "검사 결과"):
@@ -157,6 +247,7 @@ def render_metrics(checks: list, articles: list | None = None) -> None:
         problem = (counts.get("mismatch", 0) + counts.get("abolished", 0)
                    + counts.get("notfound", 0) + counts.get("error", 0))
         cols[3].metric("⚠️ 조치 필요", f"{problem}건")
+        st.markdown(U.status_pills(C.status_rows(checks)), unsafe_allow_html=True)
     if articles:
         a_problem = sum(1 for a in articles if a.is_problem)
         a_cols = st.columns(4)
@@ -164,6 +255,7 @@ def render_metrics(checks: list, articles: list | None = None) -> None:
         a_cols[1].metric("✅ 조문 확인", f"{sum(1 for a in articles if a.status == 'ok')}건")
         a_cols[2].metric("🟠⛔ 변경·삭제", f"{sum(1 for a in articles if a.status in ('changed', 'deleted'))}건")
         a_cols[3].metric("⚠️ 조문 조치 필요", f"{a_problem}건")
+        st.markdown(U.status_pills(C.article_rows(articles)), unsafe_allow_html=True)
 
 
 def render_problem_details(checks: list, key: str) -> None:
@@ -258,7 +350,7 @@ def render_article_results(checks: list, key: str) -> pd.DataFrame:
 
 def render_downloads(prefix: str, names: list, articles: list, source: str,
                      upcoming: list | None = None, system: dict | None = None,
-                     diff: dict | None = None) -> None:
+                     diff: dict | None = None, citations: list | None = None) -> None:
     name_df = R.names_dataframe(names)
     article_df = R.articles_dataframe(articles)
     sheets = {"요약": R.summary_dataframe(R.summary_rows(names, articles, source))}
@@ -291,7 +383,8 @@ def render_downloads(prefix: str, names: list, articles: list, source: str,
                        file_name=f"법령검사보고서_{prefix}_{stamp}.md", mime="text/markdown",
                        key=f"{prefix}_md", **W)
     c4.download_button("🖨️ HTML 보고서", data=R.build_html(names, articles, source=source,
-                                                          upcoming=upcoming, system=system, diff=diff).encode("utf-8"),
+                                                          upcoming=upcoming, system=system, diff=diff,
+                                                          citations=citations).encode("utf-8"),
                        file_name=f"법령검사보고서_{prefix}_{stamp}.html", mime="text/html",
                        key=f"{prefix}_html", **W)
     with st.expander("JSON 원본 데이터"):
@@ -389,10 +482,11 @@ if not ready:
     st.info("왼쪽 사이드바에서 **API 인증값(설정 방법)**을 확인해 주세요. 인증값 없이도 문서에서 법령명·조문을 추출하는 기능은 동작합니다.")
 
 tabs = st.tabs([
-    "🏠 시작/요약", "📄 문서 검사", "🔗 인용 조문 검증", "🔎 법령 조회",
+    "🏠 시작/요약", "📄 문서 검사", "📈 대시보드", "🔗 인용 조문 검증", "🔎 법령 조회",
     "⚖️ 조문 조회", "🏛️ 법령 체계·신구 비교", "📊 엑셀 일괄", "❓ 도움말",
 ])
-tab_home, tab_doc, tab_cite, tab_law, tab_article, tab_system, tab_batch, tab_help = tabs
+(tab_home, tab_doc, tab_dash, tab_cite, tab_law, tab_article, tab_system, tab_batch,
+ tab_help) = tabs
 
 
 # ------------------------------------------------------------------
@@ -429,6 +523,10 @@ with tab_home:
                 f"- 법령 {last['names']}건 중 조치 필요 **{last['problems']}건**"
                 + (f", 인용 조문 {last['articles']}건 중 문제 **{last['article_problems']}건**" if last.get("articles") else "")
             )
+            current = _latest_result()
+            if current:
+                st.markdown(kpi_html(current["names"], current["articles"],
+                                     _upcoming_rows(current["names"])), unsafe_allow_html=True)
             if st.button("최근 결과 표 다시 열기", key="reopen", **W):
                 st.session_state["_goto"] = "doc"
         else:
@@ -459,6 +557,8 @@ with tab_home:
         )
         st.markdown("#### 주의")
         st.markdown(f"<div class='lc-note'>{DISCLAIMER}</div>", unsafe_allow_html=True)
+        st.markdown("#### 색 범례")
+        st.markdown(U.legend(), unsafe_allow_html=True)
 
     if st.session_state.get("_goto"):
         target = st.session_state.pop("_goto")
@@ -585,7 +685,9 @@ with tab_doc:
                     else:
                         close()
                     st.session_state["doc_result"] = {
-                        "key": key, "source": source_label, "names": checks, "articles": quote_checks,
+                        "key": key, "source": source_label, "names": checks,
+                        "articles": quote_checks, "citations": citations,
+                        "when": now_kst().strftime("%Y-%m-%d %H:%M"),
                     }
                     st.session_state["last_run"] = {
                         "source": source_label, "when": now_kst().strftime("%Y-%m-%d %H:%M"),
@@ -597,19 +699,182 @@ with tab_doc:
 
         result = st.session_state.get("doc_result")
         if result and result["key"] == key:
+            up = _upcoming_rows(result["names"]) if result["names"] else None
+            st.markdown(U.section("시각화 요약", "차트에 마우스를 올리면 상세 값이 보입니다"),
+                        unsafe_allow_html=True)
+            st.markdown(kpi_html(result["names"], result.get("articles"), up), unsafe_allow_html=True)
+            render_visuals(result["names"], result.get("articles"), result.get("citations"),
+                           up, key=f"doc_{key}")
             if result["names"]:
                 st.markdown("### 검사 결과")
                 render_name_results(result["names"], "doc")
             if result.get("articles"):
                 st.markdown("### 인용 조문 검증 결과")
                 render_article_results(result["articles"], "docart")
-            up = None
-            if result["names"]:
-                up = [u for c in result["names"] for u in c.upcoming]
-            render_downloads("문서", result["names"], result.get("articles") or [], result["source"], upcoming=up)
+            render_downloads("문서", result["names"], result.get("articles") or [], result["source"],
+                             upcoming=up, citations=result.get("citations"))
     else:
         st.session_state.pop("doc_text", None)
         st.info("파일을 올리거나 본문을 붙여넣으면 분석을 시작합니다.")
+
+
+def render_drilldown(names: list) -> None:
+    """대시보드의 항목별 드릴다운: 상태 필터·빠른 검색·표·조치 항목 상세."""
+    st.markdown(U.section("항목별 드릴다운", "상태 필터·빠른 검색으로 좁힌 뒤 표에서 확인하세요"),
+                unsafe_allow_html=True)
+    df = R.names_dataframe(names)
+    f1, f2 = st.columns([2, 3])
+    with f1:
+        query = st.text_input("빠른 검색 (법령명·안내·부처)", key="dash_q",
+                              placeholder="예: 개인정보, 문체부")
+    with f2:
+        status_labels = [lab for lab in df["검사 결과"].unique().tolist() if lab]
+        picked = st.multiselect("상태 필터", options=status_labels, default=status_labels,
+                                key="dash_status")
+    view = df[df["검사 결과"].isin(picked)] if picked else df
+    if query.strip():
+        needle = query.strip().lower()
+        mask = view.apply(
+            lambda row: needle in " ".join(str(v) for v in row.values).lower(), axis=1)
+        view = view[mask]
+    st.caption(f"{len(view)}건 표시 / 전체 {len(df)}건")
+    show_cols = [c for c in DASH_COLUMNS if c in view.columns]
+    st.dataframe(
+        _styled(view[show_cols], "검사 결과"), hide_index=True,
+        column_config={
+            "공식 원문": st.column_config.LinkColumn("공식 원문", display_text="원문 열기"),
+            "조치 안내": st.column_config.TextColumn("조치 안내", width="large"),
+        },
+        key="dash_table", **W,
+    )
+
+    problems = [c for c in names if c.needs_action]
+    if problems:
+        st.markdown(U.section("조치 필요 항목 상세", "항목을 고르면 근거·원문 링크를 모아 보여 줍니다"),
+                    unsafe_allow_html=True)
+        labels = [f"{c.label} · {c.input_name}" for c in problems]
+        picked_label = st.selectbox("항목 선택", options=labels, key="dash_pick")
+        chosen = problems[labels.index(picked_label)]
+        st.markdown(f"**{chosen.label}** — {chosen.input_name}")
+        detail = []
+        if chosen.official_name:
+            detail.append(f"- 검색된 정식명칭: **{chosen.official_name}**")
+        if chosen.enforce_date:
+            detail.append(f"- 최신 시행일자: {format_date(chosen.enforce_date)}")
+        if chosen.change_type:
+            detail.append(f"- 최근 제개정: {chosen.change_type}")
+        if chosen.dept:
+            detail.append(f"- 소관부처: {chosen.dept}")
+        if chosen.note:
+            detail.append(f"- 안내: {chosen.note}")
+        if chosen.context:
+            detail.append(f"- 문서 속 문맥: {truncate(chosen.context, 160)}")
+        if detail:
+            st.markdown("\n".join(detail))
+        if chosen.upcoming:
+            st.markdown(f"- 시행 예정 개정 {len(chosen.upcoming)}건")
+            st.dataframe(R.upcoming_dataframe(chosen.upcoming, chosen.official_name),
+                         hide_index=True, **W)
+        if chosen.url:
+            st.link_button("국가법령정보센터 원문 열기", chosen.url)
+    else:
+        st.success("조치가 필요한 항목이 없습니다.")
+
+
+# ------------------------------------------------------------------
+# 탭: 대시보드
+# ------------------------------------------------------------------
+DASH_COLUMNS = ["입력 명칭", "검사 결과", "검색된 정식명칭", "최근 제개정", "최신 시행일자",
+                "시행 예정 개정", "소관부처", "문서 내 언급", "조치 안내", "공식 원문"]
+
+
+with tab_dash:
+    st.subheader("한눈에 보는 점검 대시보드")
+    st.caption("가장 최근 검사 결과를 요약 카드·차트·관계망으로 보여 줍니다. 아래 표에서 항목을 골라 상세를 확인하세요.")
+    latest = _latest_result()
+    if not latest or not (latest["names"] or latest["articles"]):
+        _empty_card("아직 검사 결과가 없습니다",
+                    "'📄 문서 검사' 탭에서 파일을 올리거나, '🏠 시작/요약' 탭의 샘플 검사를 실행해 보세요.", "📈")
+        g1, g2 = st.columns(2)
+        g1.markdown("- 문서 다중 검사 → **📄 문서 검사**\n- 목록 일괄 조회 → **📊 엑셀 일괄**")
+        g2.markdown("- 법령명 단건 확인 → **🔎 법령 조회**\n- 조문 인용 검증 → **🔗 인용 조문 검증**")
+    else:
+        names = latest["names"]
+        articles = latest["articles"]
+        citations = latest["citations"]
+        up = _upcoming_rows(names)
+        st.caption(f"대상: **{latest['source']}**"
+                   + (f" · 실행 {latest['when']}" if latest["when"] else ""))
+        st.markdown(kpi_html(names, articles, up), unsafe_allow_html=True)
+        st.markdown(U.status_pills(C.status_rows(names)), unsafe_allow_html=True)
+
+        st.markdown(U.section("분포와 순위", "도넛=상태 비율 · 오른쪽=문서 안 언급 순위"),
+                    unsafe_allow_html=True)
+        left, right = st.columns(2)
+        with left:
+            if not _chart(C.donut_status(names), "dash_donut"):
+                _empty_card("상태 분포를 그릴 결과가 없습니다")
+        with right:
+            if not _chart(C.bar_mentions(names, top=12), "dash_mentions"):
+                _empty_card("문서 내 언급 순위가 없습니다",
+                            "파일을 올려 검사할 때 언급 횟수를 함께 셈니다", "📄")
+
+        if citations:
+            st.markdown(U.section("법령 → 조문 인용 지도",
+                                  "면적이 큰 법령·조문을 더 많이 인용했습니다"),
+                        unsafe_allow_html=True)
+            if not _chart(C.treemap_citations(citations), "dash_tree"):
+                _empty_card("인용 지도를 그릴 데이터가 없습니다")
+
+        if articles or citations:
+            left2, right2 = st.columns(2)
+            with left2:
+                if articles:
+                    _chart(C.bar_articles(articles), "dash_art")
+                else:
+                    _empty_card("조문 검증 결과가 없습니다",
+                                "'문서 검사'에서 인용 조문까지 검증하면 상태가 표시됩니다")
+            with right2:
+                if not _chart(C.citation_network(citations), "dash_net"):
+                    _empty_card("인용 관계망이 없습니다", "「법령명」 제N조 인용을 찾으면 그려 줍니다", "🔗")
+
+        if up:
+            st.markdown(U.section("시행 예정 타임라인", "점 위 숫자는 오늘 기준 남은 일수(D-day)"),
+                        unsafe_allow_html=True)
+            _chart(C.timeline_upcoming(up), "dash_timeline")
+            legend_rows = C.timeline_legend_rows(up)
+            if legend_rows:
+                st.markdown(U.legend(legend_rows), unsafe_allow_html=True)
+        else:
+            st.caption("확인된 시행 예정 개정은 없습니다(사이드바의 '시행 예정 개정 확인'이 켜져 있을 때 조회합니다).")
+
+        if names:
+            render_drilldown(names)
+
+
+        if articles:
+            with st.expander(f"🔗 인용 조문 상세 ({len(articles)}건)", expanded=False):
+                article_labels = [f"{a.label} · {a.law_input} {a.article_input}" for a in articles]
+                picked_article = st.selectbox("조문 선택", options=article_labels, key="dash_art_pick")
+                art = articles[article_labels.index(picked_article)]
+                st.markdown(f"**{art.label}** — {art.law_input} {art.article_input}")
+                if art.article_no:
+                    st.caption(f"{art.official_name} {art.article_no} {art.title} · 시행 "
+                               f"{format_date(art.effective_date)}")
+                if art.hang_verified:
+                    st.caption(f"항·호 확인: {art.hang_verified}")
+                if art.matched_text:
+                    st.markdown(f"<div class='lc-note'><b>인용한 항·호</b><br>{art.matched_text}</div>",
+                                unsafe_allow_html=True)
+                if art.text:
+                    st.text_area("조문 원문", art.text, height=140, disabled=True,
+                                 key=f"dash_art_text_{article_labels.index(picked_article)}")
+                if art.note:
+                    st.markdown(U.note(art.note), unsafe_allow_html=True)
+                if art.context:
+                    st.caption(f"문서 속 문맥: {truncate(art.context, 160)}")
+                if art.url:
+                    st.link_button("국가법령정보센터 원문 열기", art.url)
 
 
 # ------------------------------------------------------------------
@@ -671,6 +936,8 @@ with tab_cite:
 
         saved = st.session_state.get("cite_result")
         if saved:
+            if not _chart(C.bar_articles(saved), "cite_bar"):
+                _empty_card("조문 상태 차트를 그릴 결과가 없습니다")
             render_article_results(saved, "cite")
             render_downloads("인용조문", [], saved, "인용 조문 검증")
     else:
@@ -797,6 +1064,9 @@ with tab_law:
         if r.upcoming:
             st.warning(f"시행 예정 개정 {len(r.upcoming)}건이 있습니다.")
             st.dataframe(R.upcoming_dataframe(r.upcoming, r.official_name), hide_index=True, **W)
+            _chart(C.timeline_upcoming([dict(u, name=r.official_name) for u in r.upcoming],
+                                       title="시행 예정 개정 타임라인 (D-day)"),
+                   "law_timeline")
         elif check_upcoming and r.official_name:
             st.caption("확인된 시행 예정 개정은 없습니다.")
         if r.url:
@@ -942,6 +1212,10 @@ with tab_system:
         else:
             st.markdown("#### 3단 체계")
             st.dataframe(R.system_dataframe(sys_res["nodes"]), hide_index=True, **W)
+            if not _chart(C.system_graph(sys_res, title="법령 체계 관계망"), "sys_graph"):
+                _empty_card("관계망을 그릴 수 없습니다", "법률·시행령·시행규칙 이름을 확인하지 못했습니다", "🏛️")
+            else:
+                st.caption("초록=확인, 노랑=검색 안 됨, 빨강=오류. 점선은 하위법령을 찾지 못한 연결입니다.")
             for note in sys_res.get("notes") or []:
                 st.caption(f"· {note}")
             if sys_res.get("delegation"):
@@ -979,6 +1253,10 @@ with tab_system:
                 st.info(diff_res["note"])
             if diff_res.get("changes"):
                 st.dataframe(R.diff_dataframe(diff_res["changes"]), hide_index=True, **W)
+                st.markdown(U.section("신구 조문 시각 비교",
+                                      "추가=초록, 삭제=빨강 취소선, 변경=단어 단위 하이라이트"),
+                            unsafe_allow_html=True)
+                st.markdown(U.diff_cards(diff_res["changes"], limit=30), unsafe_allow_html=True)
             render_downloads("신구비교", [], [], s_law, diff=diff_res)
 
     oldnew_res = st.session_state.get("oldnew_result")
@@ -995,6 +1273,14 @@ with tab_system:
             st.dataframe(pd.DataFrame([{"조문": p.get("no", ""), "구(이전)": p.get("old", ""),
                                         "신(현재)": p.get("new", "")} for p in pairs]),
                          hide_index=True, **W)
+            if pairs:
+                st.markdown(U.section("신구법 대조표 시각 비교",
+                                      "추가=초록, 삭제=빨강, 변경=단어 단위 하이라이트"),
+                            unsafe_allow_html=True)
+                st.markdown(U.diff_cards([
+                    {"조문": p.get("no", ""), "구분": "변경",
+                     "이전": p.get("old", ""), "현행": p.get("new", "")} for p in pairs
+                ], limit=20), unsafe_allow_html=True)
 
 
 # ------------------------------------------------------------------
@@ -1115,13 +1401,25 @@ with tab_help:
             "조문 인용 검증(verify_citations) 설계\n"
             "- `ChangooLee/mcp-kr-legislation` — target 카탈로그(lawjosub·lsDelegated·lsAbrv·datDel 등)\n"
             "- `legalize-kr/legalize-pipeline` — 법령 수집·정규화 파이프라인 구조\n"
+            "- `arnaudmiribel/streamlit-extras` — 카드형 KPI·상태 배지(pill) UI 패턴\n"
+            "- `plotly/dash-sample-apps`·`plotly/plotly.py` — 대시보드 카드 배치, 트리맵·타임라인 차트\n"
+            "- `WestHealth/pyvis` — 네트워크 그래프 노드·엣지 표현(물리엔진 없이 Plotly 좌표 계산으로 구현)\n"
+            "- `google/diff-match-patch`·`rtfpessoa/diff2html` — 단어 단위 diff와 추가(초록)/삭제(빨강) 표기\n"
+            "- `PablocFonseca/streamlit-aggrid` — 표 빠른 필터·검색 UX\n"
             "- `python-docx`, `pypdf`, `olefile`, `openpyxl`, `pandas`, `Streamlit` — 문서 파싱·표시\n"
             "- HWP/HWPX 파서는 표준 라이브러리로 직접 구현"
         )
         st.markdown("#### 변경 이력")
         st.markdown(
             f"**v{APP_VERSION}** (2026-12-15)\n"
-            "- 모듈 분리(`lawcheck/`), 단위 테스트 추가\n"
+            "- 시각화 모듈(`lawcheck/charts.py`)·UI 모듈(`lawcheck/ui.py`) 신설\n"
+            "- 상태 분포 도넛·막대, 문서 내 언급 순위, 법령→조문 인용 트리맵, 시행예정 D-day 타임라인\n"
+            "- 법률→시행령→시행규칙 관계망, 문서→법령→조문 인용 관계망(Plotly 좌표 계산)\n"
+            "- 신구법 단어 단위 Diff 뷰어(추가 초록·삭제 빨강)\n"
+            "- 대시보드 탭·KPI 카드·상태 배지·빈 상태 안내 카드, 빠른 검색·상태 필터·항목 드릴다운\n"
+            "- HTML 보고서에 KPI 카드·상태 분포·인용 순위·Diff 반영\n"
+            "\n"
+            "**v3.0.0** (2026-12-15)\n"
             "- 조문 항·호·목 단위 인용 검증, 삭제 조문 판별\n"
             "- 법령 체계(3단·위임조문), 신구 조문 비교, 시행 예정 목록(D-day)\n"
             "- 별표·서식·위임법령·연혁·관련 조례 조회\n"
