@@ -241,6 +241,11 @@ def render_article_results(checks: list, key: str) -> pd.DataFrame:
                            + (f" · 변경표시 {a.changed}" if a.changed else ""))
             if a.hang_verified:
                 st.caption(f"항·호 확인: {a.hang_verified}")
+            if a.matched_text:
+                st.markdown(
+                    f"<div class='lc-note'><b>인용한 항·호</b><br>{a.matched_text}</div>",
+                    unsafe_allow_html=True,
+                )
             if a.text:
                 st.text_area("조문 원문", a.text, height=140, disabled=True, key=f"{key}_ta_{id(a)}")
             if a.note:

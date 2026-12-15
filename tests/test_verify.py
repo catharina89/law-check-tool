@@ -380,3 +380,13 @@ def test_verify_articles_survives_unexpected_exception():
     checks = verify_articles(Boom(), [{"law": "가상법", "article": "제1조"}])
     assert len(checks) == 1
     assert checks[0].status == "error"
+
+
+def test_check_article_returns_matched_hang_text(article_dict):
+    api = FakeApi(searches={(IP_LAW, "law"): search_result(IP_LAW, [ip_item()])},
+                  article={"제29조": article_payload(article_dict)})
+    res = check_article(api, IP_LAW, "제29조 제1항 제2호")
+    assert "제1항 제2호" in res.matched_text
+    assert "접근 통제" in res.matched_text
+    row = res.to_row()
+    assert row["인용 항·호 내용"]

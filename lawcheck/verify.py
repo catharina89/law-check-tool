@@ -119,6 +119,7 @@ class ArticleCheck:
     changed: str = ""
     text: str = ""
     hang_verified: str = ""
+    matched_text: str = ""
     context: str = ""
     url: str = ""
     error: str = ""
@@ -139,6 +140,7 @@ class ArticleCheck:
             "조문 시행일자": format_date(self.effective_date),
             "조문 변경 표시": self.changed,
             "항·호 확인": self.hang_verified,
+            "인용 항·호 내용": truncate(self.matched_text, 200),
             "조문 내용": truncate(self.text, 300),
             "안내": self.note,
             "문서 속 문맥": truncate(self.context, 160),
@@ -511,6 +513,32 @@ def classify_article(article: dict, parsed: dict | None = None) -> tuple[str, st
     return ("ok", "✅ 조문 확인", "현행 조문이 조회되었습니다. 인용 취지와 내용이 맞는지는 직접 확인하세요.", verified)
 
 
+def _matched_segment(article: dict, parsed: dict | None) -> str:
+    """인용한 항·호에 해당하는 조문 조각을 찾아 준다(화면 하이라이트용)."""
+    if not parsed or not article:
+        return ""
+    hang_nodes = article.get("hang") or []
+    if not hang_nodes:
+        return ""
+    hang_no = parsed.get("hang")
+    ho_no = parsed.get("ho")
+    if hang_no:
+        h = next((h for h in hang_nodes if str(h.get("no")) == str(hang_no)), None)
+        if not h:
+            return ""
+        if ho_no not in (None, "", "각호"):
+            ho = next((x for x in h.get("ho") or [] if str(x.get("no")) == str(ho_no)), None)
+            if ho:
+                return f"제{hang_no}항 제{ho_no}호: {ho.get('text', '')}".strip()
+        return f"제{hang_no}항: {h.get('text', '')}".strip()
+    if ho_no not in (None, "", "각호"):
+        for h in hang_nodes:
+            for ho in h.get("ho") or []:
+                if str(ho.get("no")) == str(ho_no):
+                    return f"제{h.get('no')}항 제{ho_no}호: {ho.get('text', '')}".strip()
+    return ""
+
+
 def check_article(api: LawApi, law_name: str, article_text: str, context: str = "") -> ArticleCheck:
     """법령명 + 조문(항·호 포함) 한 건을 검증한다."""
     result = ArticleCheck(law_input=(law_name or "").strip(), article_input=(article_text or "").strip(),
@@ -578,6 +606,7 @@ def check_article(api: LawApi, law_name: str, article_text: str, context: str = 
     result.text = article.get("text", "")
     status, label, note, verified = classify_article(article, parsed)
     result.status, result.label, result.note, result.hang_verified = status, label, note, verified
+    result.matched_text = _matched_segment(article, parsed)
     return result
 
 
