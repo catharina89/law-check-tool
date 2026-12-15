@@ -127,7 +127,7 @@ streamlit run app.py
 
 ```bash
 pip install -r requirements-dev.txt
-pytest            # 132개 테스트 (네트워크 호출 없음)
+pytest            # 144개 테스트 (네트워크 호출 없음)
 ruff check .      # 정적 검사
 ```
 
@@ -139,6 +139,7 @@ ruff check .      # 정적 검사
 - `tests/test_report.py` — 엑셀 다중 시트·상태 색상·수식 인젝션 방지, Markdown/HTML/JSON
 - `tests/test_textio.py` — 인코딩·docx·hwpx·PDF(스캔)·CSV·HTML 추출
 - `tests/test_app.py` — Streamlit `AppTest`로 앱 렌더링·붙여넣기 추출 흐름 확인
+- `tests/test_app_flow.py` — 가짜 API로 문서 검사 → 조문 검증 → 다운로드까지 전체 흐름 실행
 
 ---
 
@@ -195,7 +196,7 @@ HWP/HWPX 파서는 외부 라이브러리 없이 표준 라이브러리(zipfile�
 ## 9. 변경 이력
 
 ### v3.0.0 (2026-12-15)
-- 로직을 `lawcheck/` 패키지로 분리하고 단위 테스트 132개 추가
+- 로직을 `lawcheck/` 패키지로 분리하고 단위 테스트 144개 추가
 - **조문 검증 고도화**: 항·호·목 단위 인용 파싱, 항/호 불일치·삭제 조문·변경 표시 판정, 조문 본문 표시
 - **법령 체계**: 법률→시행령→시행규칙 존재·시행일, 위임조문 3단비교, 위임법령 목록, 위임 표현 조문 힌트
 - **신구 비교**: 직전 시행본을 자동 선택해 조문 단위로 비교(신설·삭제·변경), 법제처 신구법 대조표 연동

@@ -19,7 +19,7 @@
 - law_utils.py, hwp_reader.py   : v2 호환 계층 (이전 코드가 같은 이름으로 동작)
 - requirements.txt              : 배포에 필요한 라이브러리
 - requirements-dev.txt          : 테스트·정적검사용(배포에는 불필요)
-- pytest.ini, tests/            : 단위 테스트 132개 (네트워크 없이 실행)
+- pytest.ini, tests/            : 단위 테스트 144개 (네트워크 없이 실행)
 - samples/                      : 체험용 가상 제안요청서 발췌문
 - .streamlit/config.toml        : 테마·업로드 크기(50MB)
 - .streamlit/secrets.toml.example : OC 값 설정 예시 (실제 값은 여기 쓰지 마세요)
