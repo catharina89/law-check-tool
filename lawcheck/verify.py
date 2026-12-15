@@ -426,7 +426,14 @@ def verify_names(api: LawApi, items: list[tuple[str, str | None]], *, text: str 
     results: list[NameCheck] = [None] * total  # type: ignore[list-item]
 
     def work(idx: int, name: str, gubun: str) -> tuple[int, NameCheck]:
-        return idx, check_name(api, name, gubun, check_upcoming=check_upcoming)
+        try:
+            return idx, check_name(api, name, gubun, check_upcoming=check_upcoming)
+        except Exception as exc:  # 예상치 못한 오류가 배치 전체를 멈추지 않게 한다
+            res = NameCheck(input_name=name, gubun=gubun)
+            res.status, res.label = "error", "⚠️ 확인 필요(오류)"
+            res.note = f"검사 중 오류: {exc}"
+            res.error = str(exc)
+            return idx, res
 
     if max_workers and max_workers > 1 and total > 2:
         with ThreadPoolExecutor(max_workers=min(max_workers, 6)) as pool:
@@ -581,7 +588,14 @@ def verify_articles(api: LawApi, pairs: list[dict], *, progress=None, max_worker
     results: list[ArticleCheck] = [None] * total  # type: ignore[list-item]
 
     def work(i: int, p: dict) -> tuple[int, ArticleCheck]:
-        return i, check_article(api, p.get("law", ""), p.get("article", ""), p.get("context", ""))
+        try:
+            return i, check_article(api, p.get("law", ""), p.get("article", ""), p.get("context", ""))
+        except Exception as exc:
+            res = ArticleCheck(law_input=p.get("law", ""), article_input=p.get("article", ""))
+            res.status, res.label = "error", "⚠️ 조회 오류"
+            res.note = f"조회 중 오류: {exc}"
+            res.error = str(exc)
+            return i, res
 
     if max_workers and max_workers > 1 and total > 2:
         with ThreadPoolExecutor(max_workers=min(max_workers, 6)) as pool:

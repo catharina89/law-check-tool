@@ -357,3 +357,26 @@ def test_article_ho_only_check():
     status, _label, _note, verified = classify_article(art, {"main": 5, "sub": None, "hang": None, "ho": 1})
     assert status == "ok"
     assert "제1호 확인" in verified
+
+
+def test_verify_names_survives_unexpected_exception():
+    class Boom:
+        def search_name(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    from lawcheck.verify import verify_names
+    checks = verify_names(Boom(), [("가상법", "법령")])
+    assert len(checks) == 1
+    assert checks[0].status == "error"
+    assert "boom" in checks[0].note
+
+
+def test_verify_articles_survives_unexpected_exception():
+    class Boom:
+        def search_name(self, *args, **kwargs):
+            raise RuntimeError("boom")
+
+    from lawcheck.verify import verify_articles
+    checks = verify_articles(Boom(), [{"law": "가상법", "article": "제1조"}])
+    assert len(checks) == 1
+    assert checks[0].status == "error"

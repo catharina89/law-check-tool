@@ -24,7 +24,7 @@ from lawcheck.config import (
     APP_NAME, APP_VERSION, DISCLAIMER, KNOWN_ABOLISHED, KNOWN_RENAMES, LAW_ALIASES, STATUS_STYLE,
 )
 from lawcheck.extract import extract_annex_refs, extract_citations, extract_law_names, guess_gubun
-from lawcheck.httpclient import ApiError, HttpClient
+from lawcheck.httpclient import HttpClient
 from lawcheck.textio import (
     SUPPORTED_EXTENSIONS, document_stats, looks_like_proposal, merge_documents, read_document,
 )
@@ -116,6 +116,11 @@ def _api_singleton(oc: str, timeout: int, retries: int, use_disk_cache: bool) ->
 
 def get_api(oc: str) -> LawApi:
     return _api_singleton(oc, timeout=12, retries=3, use_disk_cache=True)
+
+
+def _err_text(exc: Exception) -> str:
+    """ApiError면 원인별 안내문, 그 밖의 오류면 메시지를 그대로 보여 준다."""
+    return getattr(exc, "user_message", None) or str(exc)
 
 
 def _doc_key(text: str) -> str:
@@ -694,8 +699,8 @@ with tab_law:
                             target="law" if k_target == "법령" else "admrul",
                             display=50)
                         st.session_state["body_result"] = {"keyword": keyword.strip(), "res": res}
-                    except ApiError as exc:
-                        st.error(exc.user_message)
+                    except Exception as exc:
+                        st.error(_err_text(exc))
         body_res = st.session_state.get("body_result")
         if body_res:
             res = body_res["res"]
@@ -740,28 +745,28 @@ with tab_law:
                         if opt_appendix:
                             try:
                                 extra["appendix"] = api.list_appendix(result.official_name)
-                            except ApiError as e:
-                                extra["appendix"] = {"items": [], "error": e.user_message}
+                            except Exception as exc:
+                                extra["appendix"] = {"items": [], "error": _err_text(exc)}
                         if opt_delegated:
                             try:
                                 extra["delegated"] = api.get_delegated(mst=result.mst or None,
                                                                        law_id=result.law_id or None)
-                            except ApiError as e:
-                                extra["delegated"] = {"items": [], "error": e.user_message}
+                            except Exception as exc:
+                                extra["delegated"] = {"items": [], "error": _err_text(exc)}
                         if opt_ordin:
                             try:
                                 extra["ordin"] = api.list_linked_ordinances(law_id=result.law_id or None,
                                                                             mst=result.mst or None)
-                            except ApiError as e:
-                                extra["ordin"] = {"items": [], "error": e.user_message}
+                            except Exception as exc:
+                                extra["ordin"] = {"items": [], "error": _err_text(exc)}
                     if opt_history:
                         extra["history"] = upcoming_changes(api, result.official_name)
                         try:
                             extra["history_all"] = api.search_history(result.official_name,
                                                                      lid=result.law_id or None)
-                        except ApiError as exc:
+                        except Exception as exc:
                             extra["history_all"] = None
-                            extra["history_note"] = exc.user_message
+                            extra["history_note"] = _err_text(exc)
             st.session_state["single_result"] = {"result": result, "extra": extra}
 
     saved_single = st.session_state.get("single_result")
@@ -846,15 +851,18 @@ with tab_article:
         if not a_law.strip() or not a_no.strip():
             st.warning("법령명과 조문 번호를 모두 입력해 주세요.")
         else:
-            with st.spinner("조문을 조회하는 중..."):
-                check = check_article(api, a_law.strip(), a_no.strip())
-                history = None
-                if check.law_id:
-                    try:
-                        history = api.list_article_history(check.law_id, jo=None)
-                    except ApiError:
-                        history = None
-            st.session_state["article_result"] = {"check": check, "history": history}
+            try:
+                with st.spinner("조문을 조회하는 중..."):
+                    check = check_article(api, a_law.strip(), a_no.strip())
+                    history = None
+                    if check.law_id:
+                        try:
+                            history = api.list_article_history(check.law_id, jo=None)
+                        except Exception:
+                            history = None
+                st.session_state["article_result"] = {"check": check, "history": history}
+            except Exception as exc:
+                st.error(f"조문 조회 중 오류가 발생했습니다: {_err_text(exc)}")
 
     saved_article = st.session_state.get("article_result")
     if saved_article:
@@ -896,22 +904,31 @@ with tab_system:
             if not s_law.strip():
                 st.warning("법령명을 입력해 주세요.")
             else:
-                with st.spinner("상위법·하위법령과 위임조문을 조회하는 중..."):
-                    st.session_state["sys_result"] = law_system(api, s_law.strip())
+                try:
+                    with st.spinner("상위법·하위법령과 위임조문을 조회하는 중..."):
+                        st.session_state["sys_result"] = law_system(api, s_law.strip())
+                except Exception as exc:
+                    st.error(f"법령 체계 조회 중 오류: {_err_text(exc)}")
     with sc2:
         if st.button("🔀 직전 시행본과 조문 비교", disabled=not ready, key="run_diff", **W):
             if not s_law.strip():
                 st.warning("법령명을 입력해 주세요.")
             else:
-                with st.spinner("현행본과 직전 시행본을 비교하는 중..."):
-                    st.session_state["diff_result"] = diff_versions(api, s_law.strip())
+                try:
+                    with st.spinner("현행본과 직전 시행본을 비교하는 중..."):
+                        st.session_state["diff_result"] = diff_versions(api, s_law.strip())
+                except Exception as exc:
+                    st.error(f"신구 비교 중 오류: {_err_text(exc)}")
     with sc3:
         if st.button("📑 법제처 신구법 대조표", disabled=not ready, key="run_oldnew", **W):
             if not s_law.strip():
                 st.warning("법령명을 입력해 주세요.")
             else:
-                with st.spinner("법제처 신구법 대조표를 조회하는 중..."):
-                    st.session_state["oldnew_result"] = old_new_table(api, s_law.strip())
+                try:
+                    with st.spinner("법제처 신구법 대조표를 조회하는 중..."):
+                        st.session_state["oldnew_result"] = old_new_table(api, s_law.strip())
+                except Exception as exc:
+                    st.error(f"신구법 대조표 조회 중 오류: {_err_text(exc)}")
 
     sys_res = st.session_state.get("sys_result")
     if sys_res:
